@@ -73,4 +73,3 @@ jobs:
           KO_DOCKER_REPO: ${{ inputs.ko-docker-repo }}
           IMAGE_VERSION: ${{ inputs.image-version }}
         run: mise run ko-publish
-
