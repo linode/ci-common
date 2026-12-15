@@ -224,6 +224,7 @@ func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions)
 }
 
 // CloneVolume creates a volume by cloning the specified volume.
+// Cloned volumes are always detached from the original volume's instance.
 func (f *API) CloneVolume(ctx context.Context, id int, opts linodego.VolumeCloneOptions) (*linodego.Volume, error) {
 	return withFault(ctx, f, CloneVolume, &id, nil, func() (*linodego.Volume, error) {
 		original, err := f.getVolume(ctx, id)
@@ -231,15 +232,9 @@ func (f *API) CloneVolume(ctx context.Context, id int, opts linodego.VolumeClone
 			return nil, err
 		}
 
-		linodeID := NonInstanceID
-		if original.LinodeID != nil {
-			linodeID = *original.LinodeID
-		}
-
 		return f.createVolume(ctx, linodego.VolumeCreateOptions{
 			Label:      opts.Label,
 			Region:     original.Region,
-			LinodeID:   linodeID,
 			Size:       original.Size,
 			Tags:       original.Tags,
 			Encryption: original.Encryption,
