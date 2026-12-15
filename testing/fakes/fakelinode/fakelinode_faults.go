@@ -136,6 +136,11 @@ func withFault[T any](ctx context.Context, f *API, operation Operation, id *int,
 		var zero T
 		return zero, rule.fail(ctx)
 	}
+	// Check for context DeadlineExceeded or Cancelled before invoking the call.
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
 	result, err := call()
 	if err != nil {
 		return result, err
