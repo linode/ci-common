@@ -184,8 +184,10 @@ func TestResourceReadOwnership(t *testing.T) {
 		api := NewAPI()
 		now := time.Unix(100, 0)
 		api.instanceDisks[42] = InstanceDisk{
-			InstanceID:   3,
-			InstanceDisk: linodego.InstanceDisk{ID: 42, Created: &now, Updated: &now},
+			ID:         42,
+			InstanceID: 3,
+			Created:    &now,
+			Updated:    &now,
 		}
 		disks, err := api.ListInstanceDisks(t.Context(), 3, nil)
 		require.NoError(t, err)
