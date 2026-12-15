@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "helpers:githubDigestChangelogs",
+  ],
+  "schedule": [
+    "* 0 1,15 * *",
+  ],
+  "labels": ["dependencies"],
+  "postUpdateOptions": ["gomodTidy"],
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "groupName": "security updates",
+  },
+  "osvVulnerabilityAlerts": true,
+  "platformAutomerge": true,
+  "packageRules": [
+    {
+      "matchCategories": ["security"],
+      "schedule": ["at any time"],
+      "prPriority": 10,
+    },
+    {
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "automerge": true,
+    },
+  ]
+}
