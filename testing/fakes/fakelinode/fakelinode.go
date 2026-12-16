@@ -1,6 +1,7 @@
 package fakelinode
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -54,32 +55,32 @@ func NewAPI() *API {
 }
 
 // ListInstances returns the stored instances; nested fields may share state with the fake.
-func (f *API) ListInstances(ctx context.Context, _ *linodego.ListOptions) ([]linodego.Instance, error) {
+func (f *API) ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Instance, error) {
 	return withFault(ctx, f, ListInstances, nil, nil, func() ([]linodego.Instance, error) {
 		f.RLock()
-		defer f.RUnlock()
-
 		instances := make([]linodego.Instance, 0, len(f.instances))
 		for _, instance := range f.instances {
 			instances = append(instances, instance)
 		}
+		f.RUnlock()
 
-		return instances, nil
+		return paginate(instances, opts, func(a, b linodego.Instance) int { return cmp.Compare(a.ID, b.ID) })
 	})
 }
 
-// ListVolumes returns deep clones of the stored volumes.
-func (f *API) ListVolumes(ctx context.Context, _ *linodego.ListOptions) ([]linodego.Volume, error) {
+// ListVolumes returns deep clones ordered by ID. Like linodego, it returns a
+// single page when options specify a positive page, or all pages otherwise.
+// Filtering is not supported.
+func (f *API) ListVolumes(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Volume, error) {
 	return withFault(ctx, f, ListVolumes, nil, nil, func() ([]linodego.Volume, error) {
 		f.RLock()
-		defer f.RUnlock()
-
 		volumes := make([]linodego.Volume, 0, len(f.volumes))
 		for _, volume := range f.volumes {
 			volumes = append(volumes, cloneVolume(volume))
 		}
+		f.RUnlock()
 
-		return volumes, nil
+		return paginate(volumes, opts, func(a, b linodego.Volume) int { return cmp.Compare(a.ID, b.ID) })
 	})
 }
 
@@ -101,11 +102,9 @@ func clonePointer[T any](value *T) *T {
 }
 
 // ListInstanceVolumes returns deep clones of the volumes attached to the instance.
-func (f *API) ListInstanceVolumes(ctx context.Context, id int, _ *linodego.ListOptions) ([]linodego.Volume, error) {
+func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.Volume, error) {
 	return withFault(ctx, f, ListInstanceVolumes, &id, nil, func() ([]linodego.Volume, error) {
 		f.RLock()
-		defer f.RUnlock()
-
 		volumes := make([]linodego.Volume, 0, len(f.volumes))
 		for _, volume := range f.volumes {
 			linodeID := clonePointer(volume.LinodeID)
@@ -113,26 +112,69 @@ func (f *API) ListInstanceVolumes(ctx context.Context, id int, _ *linodego.ListO
 				volumes = append(volumes, cloneVolume(volume))
 			}
 		}
+		f.RUnlock()
 
-		return volumes, nil
+		return paginate(volumes, opts, func(a, b linodego.Volume) int { return cmp.Compare(a.ID, b.ID) })
 	})
 }
 
 // ListInstanceDisks returns stored disks; nested fields may share state with the fake.
-func (f *API) ListInstanceDisks(ctx context.Context, id int, _ *linodego.ListOptions) ([]linodego.InstanceDisk, error) {
+func (f *API) ListInstanceDisks(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.InstanceDisk, error) {
 	return withFault(ctx, f, ListInstanceDisks, &id, nil, func() ([]linodego.InstanceDisk, error) {
 		f.RLock()
-		defer f.RUnlock()
-
 		disks := make([]linodego.InstanceDisk, 0, len(f.instanceDisks))
 		for _, disk := range f.instanceDisks {
 			if disk.InstanceID == id {
 				disks = append(disks, disk.InstanceDisk)
 			}
 		}
+		f.RUnlock()
 
-		return disks, nil
+		return paginate(disks, opts, func(a, b linodego.InstanceDisk) int { return cmp.Compare(a.ID, b.ID) })
 	})
+}
+
+func paginate[T any](resources []T, opts *linodego.ListOptions, compare func(T, T) int) ([]T, error) {
+	pageSize := 100
+	page := 0
+	if opts != nil {
+		if opts.Filter != "" {
+			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "filtering is not implemented"}
+		}
+		if opts.PageSize > 500 {
+			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "page size must not exceed 500"}
+		}
+		if opts.PageSize > 0 {
+			pageSize = opts.PageSize
+		}
+		if opts.PageOptions != nil {
+			page = opts.Page
+		}
+	}
+
+	slices.SortFunc(resources, compare)
+	pages := (len(resources) + pageSize - 1) / pageSize
+	if opts != nil {
+		if opts.PageOptions == nil {
+			opts.PageOptions = &linodego.PageOptions{}
+		}
+		opts.Pages = pages
+		opts.Results = len(resources)
+		if page > 0 {
+			opts.Page = page
+		} else {
+			opts.Page = max(1, pages)
+		}
+	}
+	if page > 0 {
+		start := len(resources)
+		if page <= pages {
+			start = (page - 1) * pageSize
+		}
+		end := min(start+pageSize, len(resources))
+		return resources[start:end], nil
+	}
+	return resources, nil
 }
 
 // GetRegion returns the stored region; nested fields may share state with the fake.

@@ -1,36 +1,37 @@
 # Fake Linode API
 
-`fakelinode` is an in-memory implementation of a subset of the linodego v3 client interface for tests. It is not an HTTP server. The HTTP adapter and upstream integration described below are a plan, not implemented features.
+`fakelinode` is an in-memory implementation of a subset of the linodego v3 client interface for tests. It is currently only used to test a subset of operations around volumes.
 
-Use `Inject` to add an instance, volume, `fakelinode.InstanceDisk` (including its parent `InstanceID`), or region. `Remove` removes a resource using its type and ID; other fields are ignored. Duplicate injections return an error, and removing a missing resource returns a Linode not-found error. Both leave fault rules unchanged. Fault rules are matched before resource lookup, so a retained rule can still affect calls for a removed ID.
+All list methods support pagination in ID order: a positive page selects one
+page, while an unspecified page returns all results. The default page size is
+100, with a maximum of 500. They update pagination metadata in the supplied
+options. A nonempty filter returns an error because filtering is not implemented.
 
-Injected volumes are deep copied; instances, disks, and regions may share nested state with the caller, consistent with their read methods.
+## Helper methods
 
-## Goal
+* `Inject` adds an instance, volume, `fakelinode.InstanceDisk` (including its parent `InstanceID`), or region. Duplicate injections return an error. The injected resource will have its `created` field set.
 
-Run a selected subset of the upstream [linodego integration tests](https://github.com/linode/linodego/tree/main/test/integration) against the fake, without changing the upstream test source. Requests would flow through the real linodego client, an HTTP adapter, and the fake. This tests the combined behavior, not just the fake's Go methods.
+* `Mutate` modifies and returns an instance, volume, or `fakelinode.InstanceDisk`. The modified resource will have its `updated` field set. Returned volumes do not share nested state with the fake; instances and disks may.
 
-## Implementation plan
+* `Remove` deletes a resource using its type and ID. Removing a missing resource returns a Linode not-found error.
 
-1. Implement an HTTP handler backed by one `API` instance. Start with the volume create, list, get, update, resize, and delete endpoints, plus region listing needed by the upstream volume test setup. Add other endpoints only when expanding the selected tests.
-2. Translate requests and responses using the Linode API's paths, JSON, pagination envelopes, status codes, and error format. Volume timestamps need explicit wire serialization: the linodego `Volume` fields use `json:"-"` and cannot simply be marshaled as-is.
-3. Inject test regions with the capabilities required by the selected tests and add region listing support. Preserve state across requests and clients within a test run; start with fresh state for each isolated run.
-4. Close the behavioral gaps exposed by those tests. For example, volume creation currently sets `Created`, but not `Updated` or active status. Implement the needed defaults and transitions rather than returning canned success responses. Client-side wait methods poll HTTP endpoints; they are not separate API routes.
-5. Add focused adapter tests for request decoding, response and error shapes, stateful operations, and missing resources. Run existing fake tests as well. Keep unsupported routes explicit and never forward them to the real API.
+* `InjectFault` triggers an error for a matched API interaction. Fault rules are matched before resource lookup, so a retained rule can still affect calls for a removed ID. Faults are currently not removed when a resource is deleted.
 
-Start with `TestVolume_Create_smoke`, then expand to volume list, get, update, and resize tests. Tests involving instance creation, configuration, or attachment require additional fake behavior and endpoints. The full upstream suite covers many APIs outside the fake's current scope.
+## HTTP adapter
 
-## Upstream integration plan
+The adapter has no authentication and is intended for local tests only. State is shared by clients and reset when the process restarts. It seeds one region, `us-test`, with Linodes and Block Storage Encryption capabilities.
 
-The upstream client reads `LINODE_URL`; the integration harness constructs clients using it. With an adapter listening locally, run a selected test from the upstream checkout's `test` directory:
+Supported v4 endpoints are region list and get, and volume create, list, get, update, resize, and delete. List pagination is supported, but filtering is not. Unsupported endpoints return an error and are never forwarded to the real API. The fake creates volumes immediately active; it does not model all API defaults, validation, or asynchronous behavior. In particular, a volume created with no size retains size zero.
+
+## Upstream integration
+
+Set `LINODEGO_PATH` to a local [linodego checkout](https://github.com/linode/linodego/tree/main/test) and pass a Go test name pattern to the runner:
 
 ```sh
-env -u LINODE_FIXTURE_MODE \
-  LINODE_URL=http://127.0.0.1:8080 \
-  LINODE_TOKEN=dummy \
-  go test ./integration -run '^TestVolume_Create_smoke$' -count=1
+LINODEGO_PATH=/path/to/linodego \
+  ./testing/fakes/fakelinode/integration/run.sh '^TestVolume_Create_smoke$'
 ```
 
-The token must be nonempty for upstream package initialization. Do not use a real token. Fixture playback must be disabled so requests reach the adapter; record mode is also unnecessary. Confirm requests reach the local adapter and fail closed rather than falling back to the real API. Some upstream tests include polling and sleeps, so they may be slow even with a local server.
+The runner starts an adapter on an available loopback port, waits for it to be ready, and stops it afterward. It points linodego at the adapter, disables fixture mode, and supplies a dummy token; it does not use a real API token. It fails if no tests match. Some upstream tests include polling and sleeps, so they may be slow even with a local server. These tests exercise the linodego client, adapter, and fake together; individual upstream tests may make other network requests.
 
-Once the adapter exists, automate starting it, waiting for readiness, running the selected upstream tests against a pinned upstream revision, and stopping it. Report unsupported tests separately; do not treat a partial suite as full upstream compatibility.
+The create smoke, encrypted create, list, get, update, and resize tests have been exercised against the adapter. Tests involving instances, configuration, or attachment need additional endpoints and fake behavior; the full upstream suite is not supported. For reproducible runs, use a checkout pinned to the desired upstream revision.

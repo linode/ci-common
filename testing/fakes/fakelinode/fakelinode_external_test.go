@@ -109,14 +109,16 @@ func TestMutateFromAnotherPackage(t *testing.T) {
 	created, err := api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{})
 	require.NoError(t, err)
 
-	err = api.Mutate(created.ID, func(volume *linodego.Volume) {
+	mutated, err := api.Mutate(created.ID, func(volume *linodego.Volume) {
 		volume.Status = linodego.VolumeActive
 	})
 	require.NoError(t, err)
-	err = api.Mutate(created.ID, func(volume *linodego.Volume) {
+	require.Equal(t, linodego.VolumeActive, mutated.Status)
+	mutated, err = api.Mutate(created.ID, func(volume *linodego.Volume) {
 		volume.Size = 20
 	})
 	require.NoError(t, err)
+	require.Equal(t, 20, mutated.Size)
 	got, err := api.GetVolume(t.Context(), created.ID)
 	require.NoError(t, err)
 	require.Equal(t, linodego.VolumeActive, got.Status)
