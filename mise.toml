@@ -1,0 +1,8 @@
+[settings]
+minimum_release_age = "7d"  # only install versions released more than 7 days ago - https://mise.en.dev/security.html#minimum-release-age
+
+[env]
+GOTOOLCHAIN = "auto"
+
+[tools]
+go = "1.27.5"
