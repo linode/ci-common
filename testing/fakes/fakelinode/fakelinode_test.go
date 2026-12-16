@@ -3,6 +3,7 @@ package fakelinode
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -42,6 +43,160 @@ func testVolume() linodego.Volume {
 	}
 }
 
+func TestListVolumesPagination(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	for _, id := range []int{5, 2, 4, 1, 3} {
+		require.NoError(t, api.Inject(linodego.Volume{ID: id}))
+	}
+	for _, tc := range []struct {
+		name        string
+		options     *linodego.ListOptions
+		ids         []int
+		page, pages int
+	}{
+		{"nil options", nil, []int{1, 2, 3, 4, 5}, 0, 0},
+		{"all pages", &linodego.ListOptions{PageSize: 2}, []int{1, 2, 3, 4, 5}, 3, 3},
+		{"first page", &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: 1}}, []int{1, 2}, 1, 3},
+		{"middle page", &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: 2}}, []int{3, 4}, 2, 3},
+		{"last page", &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: 3}}, []int{5}, 3, 3},
+		{"past last page", &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: 4}}, []int{}, 4, 3},
+		{"large page", &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: math.MaxInt}}, []int{}, math.MaxInt, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volumes, err := api.ListVolumes(t.Context(), tc.options)
+			require.NoError(t, err)
+			ids := make([]int, 0, len(volumes))
+			for _, volume := range volumes {
+				ids = append(ids, volume.ID)
+			}
+			require.Equal(t, tc.ids, ids)
+			if tc.options != nil {
+				require.Equal(t, tc.page, tc.options.Page)
+				require.Equal(t, tc.pages, tc.options.Pages)
+				require.Equal(t, 5, tc.options.Results)
+			}
+		})
+	}
+}
+
+func TestListVolumesPaginationDefaultsAndErrors(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	opts := &linodego.ListOptions{}
+	volumes, err := api.ListVolumes(t.Context(), opts)
+	require.NoError(t, err)
+	require.Empty(t, volumes)
+	require.Equal(t, &linodego.PageOptions{Page: 1}, opts.PageOptions)
+
+	for id := 1; id <= 101; id++ {
+		require.NoError(t, api.Inject(linodego.Volume{ID: id}))
+	}
+	opts = &linodego.ListOptions{}
+	volumes, err = api.ListVolumes(t.Context(), opts)
+	require.NoError(t, err)
+	require.Len(t, volumes, 101)
+	require.Equal(t, &linodego.PageOptions{Page: 2, Pages: 2, Results: 101}, opts.PageOptions)
+
+	opts = &linodego.ListOptions{PageOptions: &linodego.PageOptions{Page: 2}}
+	volumes, err = api.ListVolumes(t.Context(), opts)
+	require.NoError(t, err)
+	require.Len(t, volumes, 1)
+	require.Equal(t, 101, volumes[0].ID)
+	require.Equal(t, &linodego.PageOptions{Page: 2, Pages: 2, Results: 101}, opts.PageOptions)
+
+	_, err = api.ListVolumes(t.Context(), &linodego.ListOptions{PageSize: 501})
+	require.Error(t, err)
+	_, err = api.ListVolumes(t.Context(), &linodego.ListOptions{Filter: `{"label":"test"}`})
+	require.ErrorContains(t, err, "filtering is not implemented")
+}
+
+func TestOtherListMethodsPagination(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	for _, id := range []int{3, 1, 2} {
+		require.NoError(t, api.Inject(linodego.Instance{ID: id}))
+		require.NoError(t, api.Inject(linodego.Volume{ID: id, LinodeID: new(5), Tags: []string{"original"}}))
+		require.NoError(t, api.Inject(InstanceDisk{InstanceDisk: linodego.InstanceDisk{ID: id}, InstanceID: 5}))
+	}
+	require.NoError(t, api.Inject(linodego.Volume{ID: 4, LinodeID: new(6)}))
+	require.NoError(t, api.Inject(linodego.Volume{ID: 5}))
+	require.NoError(t, api.Inject(InstanceDisk{InstanceDisk: linodego.InstanceDisk{ID: 4}, InstanceID: 6}))
+
+	for _, tc := range []struct {
+		name string
+		list func(*linodego.ListOptions) ([]int, error)
+	}{
+		{"instances", func(opts *linodego.ListOptions) ([]int, error) {
+			instances, err := api.ListInstances(t.Context(), opts)
+			ids := make([]int, 0, len(instances))
+			for _, instance := range instances {
+				ids = append(ids, instance.ID)
+			}
+			return ids, err
+		}},
+		{"instance volumes", func(opts *linodego.ListOptions) ([]int, error) {
+			volumes, err := api.ListInstanceVolumes(t.Context(), 5, opts)
+			ids := make([]int, 0, len(volumes))
+			for _, volume := range volumes {
+				ids = append(ids, volume.ID)
+			}
+			return ids, err
+		}},
+		{"instance disks", func(opts *linodego.ListOptions) ([]int, error) {
+			disks, err := api.ListInstanceDisks(t.Context(), 5, opts)
+			ids := make([]int, 0, len(disks))
+			for _, disk := range disks {
+				ids = append(ids, disk.ID)
+			}
+			return ids, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := tc.list(nil)
+			require.NoError(t, err)
+			require.Equal(t, []int{1, 2, 3}, ids)
+
+			opts := &linodego.ListOptions{PageSize: 2}
+			ids, err = tc.list(opts)
+			require.NoError(t, err)
+			require.Equal(t, []int{1, 2, 3}, ids)
+			require.Equal(t, &linodego.PageOptions{Page: 2, Pages: 2, Results: 3}, opts.PageOptions)
+
+			opts = &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: 2}}
+			ids, err = tc.list(opts)
+			require.NoError(t, err)
+			require.Equal(t, []int{3}, ids)
+			require.Equal(t, &linodego.PageOptions{Page: 2, Pages: 2, Results: 3}, opts.PageOptions)
+
+			opts = &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: math.MaxInt}}
+			ids, err = tc.list(opts)
+			require.NoError(t, err)
+			require.Empty(t, ids)
+			require.Equal(t, &linodego.PageOptions{Page: math.MaxInt, Pages: 2, Results: 3}, opts.PageOptions)
+
+			for _, opts := range []*linodego.ListOptions{{PageSize: 501}, {Filter: `{"id":1}`}} {
+				_, err = tc.list(opts)
+				var apiErr *linodego.Error
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.Code)
+			}
+		})
+	}
+
+	opts := &linodego.ListOptions{PageSize: 1, PageOptions: &linodego.PageOptions{Page: 2}}
+	volumes, err := api.ListInstanceVolumes(t.Context(), 5, opts)
+	require.NoError(t, err)
+	require.Len(t, volumes, 1)
+	volumes[0].Tags[0] = "changed"
+	stored, err := api.GetVolume(t.Context(), volumes[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"original"}, stored.Tags)
+}
+
 func TestMutate(t *testing.T) {
 	t.Parallel()
 
@@ -54,17 +209,26 @@ func TestMutate(t *testing.T) {
 		InstanceID: 3,
 	}
 
-	require.NoError(t, api.Mutate(42, func(instance *linodego.Instance) {
+	mutatedInstance, err := api.Mutate(42, func(instance *linodego.Instance) {
 		instance.Status = linodego.InstanceRunning
-	}))
-	require.NoError(t, api.Mutate(42, func(volume *linodego.Volume) {
+	})
+	require.NoError(t, err)
+	require.Equal(t, linodego.InstanceRunning, mutatedInstance.Status)
+	require.NotNil(t, mutatedInstance.Updated)
+	mutatedVolume, err := api.Mutate(42, func(volume *linodego.Volume) {
 		volume.Status = linodego.VolumeActive
 		volume.Tags[0] = "changed"
-	}))
-	require.NoError(t, api.Mutate(42, func(disk *InstanceDisk) {
+	})
+	require.NoError(t, err)
+	require.Equal(t, linodego.VolumeActive, mutatedVolume.Status)
+	require.NotNil(t, mutatedVolume.Updated)
+	mutatedDisk, err := api.Mutate(42, func(disk *InstanceDisk) {
 		disk.InstanceID = 5
 		disk.Status = linodego.DiskReady
-	}))
+	})
+	require.NoError(t, err)
+	require.Equal(t, 5, mutatedDisk.InstanceID)
+	require.NotNil(t, mutatedDisk.Updated)
 
 	instance, err := api.GetInstance(t.Context(), 42)
 	require.NoError(t, err)
@@ -87,17 +251,21 @@ func TestMutateMissingAndNilCallback(t *testing.T) {
 
 	api := NewAPI()
 	called := false
-	for _, err := range []error{
-		api.Mutate(42, func(*linodego.Instance) { called = true }),
-		api.Mutate(42, func(*linodego.Volume) { called = true }),
-		api.Mutate(42, func(*InstanceDisk) { called = true }),
-	} {
+	instance, instanceErr := api.Mutate(42, func(*linodego.Instance) { called = true })
+	volume, volumeErr := api.Mutate(42, func(*linodego.Volume) { called = true })
+	disk, diskErr := api.Mutate(42, func(*InstanceDisk) { called = true })
+	require.Nil(t, instance)
+	require.Nil(t, volume)
+	require.Nil(t, disk)
+	for _, err := range []error{instanceErr, volumeErr, diskErr} {
 		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, http.StatusNotFound, apiErr.Code)
 	}
 	require.False(t, called)
-	require.Error(t, api.Mutate[linodego.Volume](42, nil))
+	volume, err := api.Mutate[linodego.Volume](42, nil)
+	require.Error(t, err)
+	require.Nil(t, volume)
 }
 
 func TestMutateVolumeCopiesCallbackData(t *testing.T) {
@@ -106,13 +274,21 @@ func TestMutateVolumeCopiesCallbackData(t *testing.T) {
 	api := NewAPI()
 	api.volumes[42] = testVolume()
 	tags := []string{"updated"}
-	require.NoError(t, api.Mutate(42, func(volume *linodego.Volume) {
+	mutated, err := api.Mutate(42, func(volume *linodego.Volume) {
 		volume.Tags = tags
-	}))
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"updated"}, mutated.Tags)
 	tags[0] = "changed"
 	got, err := api.GetVolume(context.Background(), 42)
 	require.NoError(t, err)
 	require.Equal(t, []string{"updated"}, got.Tags)
+	mutated.Tags[0] = "result changed"
+	*mutated.Updated = time.Time{}
+	got, err = api.GetVolume(context.Background(), 42)
+	require.NoError(t, err)
+	require.Equal(t, []string{"updated"}, got.Tags)
+	require.False(t, got.Updated.IsZero())
 }
 
 func TestConcurrentMutateVolume(t *testing.T) {
@@ -127,7 +303,7 @@ func TestConcurrentMutateVolume(t *testing.T) {
 	for range workers {
 		go func() {
 			for range iterations {
-				if err := api.Mutate(created.ID, func(volume *linodego.Volume) {
+				if _, err := api.Mutate(created.ID, func(volume *linodego.Volume) {
 					volume.Size++
 				}); err != nil {
 					results <- err

@@ -203,7 +203,8 @@ func TestFaultDoesNotAffectInternalCalls(t *testing.T) {
 	_, err = api.CreateVolume(ctx, linodego.VolumeCreateOptions{})
 	require.ErrorIs(t, err, injected)
 
-	require.NoError(t, api.Mutate(original.ID, func(volume *linodego.Volume) { volume.Status = linodego.VolumeActive }))
+	_, err = api.Mutate(original.ID, func(volume *linodego.Volume) { volume.Status = linodego.VolumeActive })
+	require.NoError(t, err)
 	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Err: injected, Times: 1}))
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
