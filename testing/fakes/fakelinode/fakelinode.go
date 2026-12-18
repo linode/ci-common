@@ -27,11 +27,11 @@ type API struct {
 	// share a single lock for access to all maps
 	sync.RWMutex
 
-	instances     map[int]linodego.Instance
-	volumes       map[int]linodego.Volume
-	nextVolumeID  int
-	instanceDisks map[int]InstanceDisk
-	regions       map[string]linodego.Region
+	instances    map[int]Instance
+	volumes      map[int]linodego.Volume
+	nextVolumeID int
+
+	regions map[string]linodego.Region
 
 	faultMu sync.Mutex
 	faults  []FaultRule
@@ -40,17 +40,17 @@ type API struct {
 // API implements the LinodeClient interface.
 var _ LinodeClient = &API{}
 
-type InstanceDisk struct {
-	linodego.InstanceDisk
-	InstanceID int
+type Instance struct {
+	linodego.Instance
+	Disks   map[int]linodego.InstanceDisk
+	Configs map[int]linodego.InstanceConfig
 }
 
 func NewAPI() *API {
 	return &API{
-		instances:     make(map[int]linodego.Instance),
-		volumes:       make(map[int]linodego.Volume),
-		instanceDisks: make(map[int]InstanceDisk),
-		regions:       make(map[string]linodego.Region),
+		instances: make(map[int]Instance),
+		volumes:   make(map[int]linodego.Volume),
+		regions:   make(map[string]linodego.Region),
 	}
 }
 
@@ -60,7 +60,7 @@ func (f *API) ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]
 		f.RLock()
 		instances := make([]linodego.Instance, 0, len(f.instances))
 		for _, instance := range f.instances {
-			instances = append(instances, instance)
+			instances = append(instances, instance.Instance)
 		}
 		f.RUnlock()
 
@@ -122,11 +122,14 @@ func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.Li
 func (f *API) ListInstanceDisks(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.InstanceDisk, error) {
 	return withFault(ctx, f, ListInstanceDisks, &id, nil, func() ([]linodego.InstanceDisk, error) {
 		f.RLock()
-		disks := make([]linodego.InstanceDisk, 0, len(f.instanceDisks))
-		for _, disk := range f.instanceDisks {
-			if disk.InstanceID == id {
-				disks = append(disks, disk.InstanceDisk)
-			}
+		instance, ok := f.instances[id]
+		if !ok {
+			f.RUnlock()
+			return nil, errNotFound
+		}
+		disks := make([]linodego.InstanceDisk, 0, len(instance.Disks))
+		for _, disk := range instance.Disks {
+			disks = append(disks, disk)
 		}
 		f.RUnlock()
 
@@ -203,8 +206,20 @@ func (f *API) GetInstance(ctx context.Context, id int) (*linodego.Instance, erro
 			return nil, errNotFound
 		}
 
-		return &instance, nil
+		return &instance.Instance, nil
 	})
+}
+
+// HasInstanceConfig reports whether the configuration belongs to the instance.
+func (f *API) HasInstanceConfig(instanceID, configID int) bool {
+	f.RLock()
+	defer f.RUnlock()
+	instance, ok := f.instances[instanceID]
+	if !ok {
+		return false
+	}
+	_, ok = instance.Configs[configID]
+	return ok
 }
 
 // GetVolume returns a deep clone of the stored volume.

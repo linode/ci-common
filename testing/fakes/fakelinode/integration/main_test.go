@@ -71,6 +71,193 @@ func TestClientVolumeLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, apiErr.Code)
 }
 
+func TestClientVolumeAttachment(t *testing.T) {
+	t.Parallel()
+
+	api := fakelinode.NewAPI()
+	server := httptest.NewServer(newHandler(api))
+	t.Cleanup(server.Close)
+	client, err := linodego.NewClient(server.Client())
+	require.NoError(t, err)
+	client.SetBaseURL(server.URL).SetPollDelay(time.Millisecond).SetRetryCount(0)
+
+	instance, err := client.CreateInstance(t.Context(), linodego.InstanceCreateOptions{
+		Label: "instance", Region: "us-test", Type: "g6-nanode-1", Booted: linodego.Pointer(false),
+	})
+	require.NoError(t, err)
+	require.NotZero(t, instance.ID)
+	require.Equal(t, linodego.InstanceOffline, instance.Status)
+	require.NotNil(t, instance.Created)
+	require.NotNil(t, instance.Updated)
+
+	_, err = api.Mutate(instance.ID, func(instance *fakelinode.Instance) {
+		instance.Configs = map[int]linodego.InstanceConfig{1: {ID: 1, Label: "injected"}}
+	})
+	require.NoError(t, err)
+	config, err := client.CreateInstanceConfig(t.Context(), instance.ID, linodego.InstanceConfigCreateOptions{
+		Label: "config",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, config.ID)
+	require.Equal(t, "config", config.Label)
+	require.NotNil(t, config.Created)
+	stored, err := api.Mutate(instance.ID, func(*fakelinode.Instance) {})
+	require.NoError(t, err)
+	require.Equal(t, "injected", stored.Configs[1].Label)
+	require.Equal(t, "config", stored.Configs[config.ID].Label)
+
+	volume, err := client.CreateVolume(t.Context(), linodego.VolumeCreateOptions{Label: "volume"})
+	require.NoError(t, err)
+	_, err = client.WaitForVolumeLinodeID(t.Context(), volume.ID, nil)
+	require.NoError(t, err)
+
+	other, err := client.CreateInstance(t.Context(), linodego.InstanceCreateOptions{Label: "other"})
+	require.NoError(t, err)
+	_, err = client.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{
+		LinodeID: other.ID, ConfigID: config.ID,
+	})
+	var apiErr *linodego.Error
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.Code)
+	volume, err = client.GetVolume(t.Context(), volume.ID)
+	require.NoError(t, err)
+	require.Nil(t, volume.LinodeID)
+
+	_, err = client.AttachVolume(t.Context(), volume.ID+100, &linodego.VolumeAttachOptions{
+		LinodeID: instance.ID, ConfigID: config.ID,
+	})
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.Code)
+	require.NoError(t, api.InjectFault(fakelinode.FaultRule{
+		Operation: fakelinode.AttachVolume, ResourceID: &volume.ID, Times: 1,
+		Err: &linodego.Error{Code: http.StatusServiceUnavailable, Message: "injected"},
+	}))
+	_, err = client.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{
+		LinodeID: instance.ID, ConfigID: config.ID,
+	})
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusServiceUnavailable, apiErr.Code)
+	volume, err = client.GetVolume(t.Context(), volume.ID)
+	require.NoError(t, err)
+	require.Nil(t, volume.LinodeID)
+
+	otherServer := httptest.NewServer(newHandler(api))
+	t.Cleanup(otherServer.Close)
+	otherClient, err := linodego.NewClient(otherServer.Client())
+	require.NoError(t, err)
+	otherClient.SetBaseURL(otherServer.URL).SetRetryCount(0)
+	volume, err = otherClient.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{
+		LinodeID: instance.ID, ConfigID: config.ID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, volume.LinodeID)
+	require.Equal(t, instance.ID, *volume.LinodeID)
+	require.Equal(t, instance.Label, volume.LinodeLabel)
+	require.NotNil(t, volume.Updated)
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err = client.WaitForVolumeLinodeID(waitCtx, volume.ID, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	volume, err = client.WaitForVolumeLinodeID(t.Context(), volume.ID, &instance.ID)
+	require.NoError(t, err)
+	require.Equal(t, instance.Label, volume.LinodeLabel)
+	_, err = client.WaitForVolumeStatus(t.Context(), volume.ID, linodego.VolumeActive)
+	require.NoError(t, err)
+
+	require.NoError(t, client.DeleteInstance(t.Context(), instance.ID))
+	volume, err = client.GetVolume(t.Context(), volume.ID)
+	require.NoError(t, err)
+	require.Nil(t, volume.LinodeID)
+	require.Empty(t, volume.LinodeLabel)
+	_, err = client.GetInstance(t.Context(), instance.ID)
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.Code)
+	_, err = client.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{
+		LinodeID: other.ID, ConfigID: config.ID,
+	})
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.Code)
+}
+
+func TestConcurrentInstanceCreation(t *testing.T) {
+	t.Parallel()
+
+	api := fakelinode.NewAPI()
+	require.NoError(t, api.Inject(fakelinode.Instance{ID: 1}))
+	server := httptest.NewServer(newHandler(api))
+	t.Cleanup(server.Close)
+	client, err := linodego.NewClient(server.Client())
+	require.NoError(t, err)
+	client.SetBaseURL(server.URL)
+
+	type result struct {
+		instance *linodego.Instance
+		err      error
+	}
+	const count = 10
+	results := make(chan result, count)
+	for range count {
+		go func() {
+			instance, err := client.CreateInstance(t.Context(), linodego.InstanceCreateOptions{})
+			results <- result{instance, err}
+		}()
+	}
+	ids := make(map[int]bool)
+	for range count {
+		result := <-results
+		require.NoError(t, result.err)
+		require.NotEqual(t, 1, result.instance.ID)
+		require.False(t, ids[result.instance.ID])
+		ids[result.instance.ID] = true
+	}
+}
+
+func TestConcurrentConfigCreation(t *testing.T) {
+	t.Parallel()
+
+	api := fakelinode.NewAPI()
+	require.NoError(t, api.Inject(fakelinode.Instance{
+		ID:      1,
+		Configs: map[int]linodego.InstanceConfig{1: {ID: 1, Label: "injected"}},
+	}))
+	server := httptest.NewServer(newHandler(api))
+	t.Cleanup(server.Close)
+	otherServer := httptest.NewServer(newHandler(api))
+	t.Cleanup(otherServer.Close)
+	client, err := linodego.NewClient(server.Client())
+	require.NoError(t, err)
+	client.SetBaseURL(server.URL)
+	otherClient, err := linodego.NewClient(otherServer.Client())
+	require.NoError(t, err)
+	otherClient.SetBaseURL(otherServer.URL)
+
+	type result struct {
+		config *linodego.InstanceConfig
+		err    error
+	}
+	const count = 10
+	results := make(chan result, count)
+	for i := range count {
+		go func() {
+			c := client
+			if i%2 == 0 {
+				c = otherClient
+			}
+			config, err := c.CreateInstanceConfig(t.Context(), 1, linodego.InstanceConfigCreateOptions{Label: "created"})
+			results <- result{config, err}
+		}()
+	}
+	ids := map[int]bool{1: true}
+	for range count {
+		result := <-results
+		require.NoError(t, result.err)
+		require.False(t, ids[result.config.ID])
+		require.True(t, api.HasInstanceConfig(1, result.config.ID))
+		ids[result.config.ID] = true
+	}
+}
+
 func TestPaginationAndFaults(t *testing.T) {
 	t.Parallel()
 
@@ -141,6 +328,10 @@ func TestInvalidRequests(t *testing.T) {
 		{"unknown endpoint", "GET", "/v4/instances", "", http.StatusNotFound},
 		{"wrong method", "POST", "/v4/volumes/1", "", http.StatusMethodNotAllowed},
 		{"invalid ID", "GET", "/v4/volumes/no", "", http.StatusBadRequest},
+		{"invalid instance ID", "GET", "/v4/linode/instances/no", "", http.StatusBadRequest},
+		{"missing instance", "POST", "/v4/linode/instances/99/configs", `{}`, http.StatusNotFound},
+		{"invalid attachment", "POST", "/v4/volumes/1/attach", `{}`, http.StatusBadRequest},
+		{"missing attachment instance", "POST", "/v4/volumes/1/attach", `{"linode_id":99}`, http.StatusNotFound},
 		{"malformed JSON", "POST", "/v4/volumes", "{", http.StatusBadRequest},
 		{"null JSON", "POST", "/v4/volumes", "null", http.StatusBadRequest},
 		{"multiple JSON values", "POST", "/v4/volumes", "{} {}", http.StatusBadRequest},

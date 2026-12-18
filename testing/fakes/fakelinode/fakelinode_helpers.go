@@ -9,12 +9,12 @@ import (
 
 // MutableResource identifies the resources that can be changed through Mutate.
 type MutableResource interface {
-	linodego.Instance | linodego.Volume | InstanceDisk
+	Instance | linodego.Volume
 }
 
-// Mutate atomically applies mut to an existing instance, volume, or instance disk
+// Mutate atomically applies mut to an existing instance or volume
 // and returns the modified resource. Returned volumes do not share nested state
-// with the fake; instances and disks may. It returns a Linode API not-found error
+// with the fake; instances may. It returns a Linode API not-found error
 // if the resource does not exist.
 // The callback must not call methods on f or use the resource after it returns.
 func (f *API) Mutate[T MutableResource](id int, mut func(*T)) (*T, error) {
@@ -31,15 +31,12 @@ func (f *API) Mutate[T MutableResource](id int, mut func(*T)) (*T, error) {
 	var err error
 
 	switch mut := any(mut).(type) {
-	case func(*linodego.Instance):
-		timedMut := func(inst *linodego.Instance) { mut(inst); inst.Updated = &now }
+	case func(*Instance):
+		timedMut := func(inst *Instance) { mut(inst); inst.Updated = &now }
 		result, err = mutateResource(f.instances, id, timedMut, nil)
 	case func(*linodego.Volume):
 		timedMut := func(vol *linodego.Volume) { mut(vol); vol.Updated = &now }
 		result, err = mutateResource(f.volumes, id, timedMut, cloneVolume)
-	case func(*InstanceDisk):
-		timedMut := func(disk *InstanceDisk) { mut(disk); disk.Updated = &now }
-		result, err = mutateResource(f.instanceDisks, id, timedMut, nil)
 	default:
 		return nil, fmt.Errorf("unsupported resource mutation type %T", mut)
 	}
@@ -87,15 +84,12 @@ func (f *API) Inject[T InjectableResource](resource T) error {
 	defer f.Unlock()
 
 	switch resource := any(resource).(type) {
-	case linodego.Instance:
+	case Instance:
 		resource.Created = &now
 		return injectResource(f.instances, resource.ID, resource)
 	case linodego.Volume:
 		resource.Created = &now
 		return injectResource(f.volumes, resource.ID, cloneVolume(resource))
-	case InstanceDisk:
-		resource.Created = &now
-		return injectResource(f.instanceDisks, resource.ID, resource)
 	case linodego.Region:
 		return injectResource(f.regions, resource.ID, resource)
 	default:
@@ -118,12 +112,10 @@ func (f *API) Remove[T InjectableResource](resource T) error {
 	defer f.Unlock()
 
 	switch resource := any(resource).(type) {
-	case linodego.Instance:
+	case Instance:
 		return removeResource(f.instances, resource.ID)
 	case linodego.Volume:
 		return removeResource(f.volumes, resource.ID)
-	case InstanceDisk:
-		return removeResource(f.instanceDisks, resource.ID)
 	case linodego.Region:
 		return removeResource(f.regions, resource.ID)
 	default:

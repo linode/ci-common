@@ -118,13 +118,19 @@ func TestOtherListMethodsPagination(t *testing.T) {
 
 	api := NewAPI()
 	for _, id := range []int{3, 1, 2} {
-		require.NoError(t, api.Inject(linodego.Instance{ID: id}))
+		require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: id}}))
 		require.NoError(t, api.Inject(linodego.Volume{ID: id, LinodeID: new(5), Tags: []string{"original"}}))
-		require.NoError(t, api.Inject(InstanceDisk{InstanceDisk: linodego.InstanceDisk{ID: id}, InstanceID: 5}))
 	}
 	require.NoError(t, api.Inject(linodego.Volume{ID: 4, LinodeID: new(6)}))
 	require.NoError(t, api.Inject(linodego.Volume{ID: 5}))
-	require.NoError(t, api.Inject(InstanceDisk{InstanceDisk: linodego.InstanceDisk{ID: 4}, InstanceID: 6}))
+	_, err := api.Mutate(1, func(instance *Instance) {
+		instance.Disks = map[int]linodego.InstanceDisk{1: {ID: 1}, 2: {ID: 2}, 3: {ID: 3}}
+	})
+	require.NoError(t, err)
+	_, err = api.Mutate(2, func(instance *Instance) {
+		instance.Disks = map[int]linodego.InstanceDisk{4: {ID: 4}}
+	})
+	require.NoError(t, err)
 
 	for _, tc := range []struct {
 		name string
@@ -147,7 +153,7 @@ func TestOtherListMethodsPagination(t *testing.T) {
 			return ids, err
 		}},
 		{"instance disks", func(opts *linodego.ListOptions) ([]int, error) {
-			disks, err := api.ListInstanceDisks(t.Context(), 5, opts)
+			disks, err := api.ListInstanceDisks(t.Context(), 1, opts)
 			ids := make([]int, 0, len(disks))
 			for _, disk := range disks {
 				ids = append(ids, disk.ID)
@@ -197,20 +203,29 @@ func TestOtherListMethodsPagination(t *testing.T) {
 	require.Equal(t, []string{"original"}, stored.Tags)
 }
 
+func TestListInstanceDisksMissingInstance(t *testing.T) {
+	api := NewAPI()
+	_, err := api.ListInstanceDisks(t.Context(), 42, nil)
+	require.ErrorIs(t, err, errNotFound)
+	require.True(t, api.TryLock())
+	api.Unlock()
+}
+
 func TestMutate(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	api.instances[42] = linodego.Instance{ID: 42, Status: linodego.InstanceBooting}
-	api.volumes[42] = testVolume()
-	api.instanceDisks[42] = InstanceDisk{
-		ID:         42,
-		Status:     linodego.DiskNotReady,
-		InstanceID: 3,
+	api.instances[42] = Instance{
+		Instance: linodego.Instance{ID: 42, Status: linodego.InstanceBooting},
+		Disks:    map[int]linodego.InstanceDisk{42: {ID: 42, Status: linodego.DiskNotReady}},
 	}
+	api.volumes[42] = testVolume()
 
-	mutatedInstance, err := api.Mutate(42, func(instance *linodego.Instance) {
+	mutatedInstance, err := api.Mutate(42, func(instance *Instance) {
 		instance.Status = linodego.InstanceRunning
+		disk := instance.Disks[42]
+		disk.Status = linodego.DiskReady
+		instance.Disks[42] = disk
 	})
 	require.NoError(t, err)
 	require.Equal(t, linodego.InstanceRunning, mutatedInstance.Status)
@@ -222,14 +237,6 @@ func TestMutate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, linodego.VolumeActive, mutatedVolume.Status)
 	require.NotNil(t, mutatedVolume.Updated)
-	mutatedDisk, err := api.Mutate(42, func(disk *InstanceDisk) {
-		disk.InstanceID = 5
-		disk.Status = linodego.DiskReady
-	})
-	require.NoError(t, err)
-	require.Equal(t, 5, mutatedDisk.InstanceID)
-	require.NotNil(t, mutatedDisk.Updated)
-
 	instance, err := api.GetInstance(t.Context(), 42)
 	require.NoError(t, err)
 	require.Equal(t, linodego.InstanceRunning, instance.Status)
@@ -237,13 +244,59 @@ func TestMutate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, linodego.VolumeActive, volume.Status)
 	require.Equal(t, []string{"changed"}, volume.Tags)
-	disks, err := api.ListInstanceDisks(t.Context(), 3, nil)
-	require.NoError(t, err)
-	require.Empty(t, disks)
-	disks, err = api.ListInstanceDisks(t.Context(), 5, nil)
+	disks, err := api.ListInstanceDisks(t.Context(), 42, nil)
 	require.NoError(t, err)
 	require.Len(t, disks, 1)
 	require.Equal(t, linodego.DiskReady, disks[0].Status)
+}
+
+func TestInstanceConfigOwnership(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	require.False(t, api.HasInstanceConfig(1, 1))
+	require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: 1}}))
+	require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: 2}}))
+	_, err := api.Mutate(1, func(instance *Instance) {
+		instance.Configs = map[int]linodego.InstanceConfig{1: {ID: 1, Label: "config"}}
+	})
+	require.NoError(t, err)
+	require.True(t, api.HasInstanceConfig(1, 1))
+	require.Equal(t, "config", api.instances[1].Configs[1].Label)
+	require.False(t, api.HasInstanceConfig(2, 1))
+	_, err = api.Mutate(1, func(instance *Instance) { delete(instance.Configs, 1) })
+	require.NoError(t, err)
+	require.False(t, api.HasInstanceConfig(1, 1))
+	require.NoError(t, api.Remove(Instance{Instance: linodego.Instance{ID: 1}}))
+	require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: 1}}))
+	require.False(t, api.HasInstanceConfig(1, 1))
+}
+
+func TestConcurrentInstanceConfigMutation(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	require.NoError(t, api.Inject(Instance{
+		Instance: linodego.Instance{ID: 1},
+		Configs:  make(map[int]linodego.InstanceConfig),
+	}))
+	const count = 20
+	results := make(chan error, count)
+	for id := range count {
+		go func() {
+			_, err := api.Mutate(1, func(instance *Instance) {
+				instance.Configs[id] = linodego.InstanceConfig{ID: id}
+			})
+			results <- err
+		}()
+	}
+	for range count {
+		require.NoError(t, <-results)
+	}
+	for id := range count {
+		require.True(t, api.HasInstanceConfig(1, id))
+		require.Equal(t, id, api.instances[1].Configs[id].ID)
+	}
 }
 
 func TestMutateMissingAndNilCallback(t *testing.T) {
@@ -251,13 +304,11 @@ func TestMutateMissingAndNilCallback(t *testing.T) {
 
 	api := NewAPI()
 	called := false
-	instance, instanceErr := api.Mutate(42, func(*linodego.Instance) { called = true })
+	instance, instanceErr := api.Mutate(42, func(*Instance) { called = true })
 	volume, volumeErr := api.Mutate(42, func(*linodego.Volume) { called = true })
-	disk, diskErr := api.Mutate(42, func(*InstanceDisk) { called = true })
 	require.Nil(t, instance)
 	require.Nil(t, volume)
-	require.Nil(t, disk)
-	for _, err := range []error{instanceErr, volumeErr, diskErr} {
+	for _, err := range []error{instanceErr, volumeErr} {
 		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, http.StatusNotFound, apiErr.Code)
@@ -328,7 +379,7 @@ func TestResourceReadOwnership(t *testing.T) {
 		t.Parallel()
 
 		api := NewAPI()
-		api.instances[42] = testInstance()
+		api.instances[42] = Instance{Instance: testInstance()}
 		mutate := func(instance *linodego.Instance) {
 			*instance.Created = time.Time{}
 			*instance.Updated = time.Time{}
@@ -345,13 +396,13 @@ func TestResourceReadOwnership(t *testing.T) {
 		instance, err := api.GetInstance(t.Context(), 42)
 		require.NoError(t, err)
 		mutate(instance)
-		require.NotEqual(t, testInstance(), api.instances[42])
+		require.NotEqual(t, testInstance(), api.instances[42].Instance)
 
 		instances, err := api.ListInstances(t.Context(), nil)
 		require.NoError(t, err)
 		require.Len(t, instances, 1)
 		mutate(&instances[0])
-		require.NotEqual(t, testInstance(), api.instances[42])
+		require.NotEqual(t, testInstance(), api.instances[42].Instance)
 	})
 
 	t.Run("disk", func(t *testing.T) {
@@ -359,19 +410,19 @@ func TestResourceReadOwnership(t *testing.T) {
 
 		api := NewAPI()
 		now := time.Unix(100, 0)
-		api.instanceDisks[42] = InstanceDisk{
-			ID:         42,
-			InstanceID: 3,
-			Created:    &now,
-			Updated:    &now,
+		api.instances[3] = Instance{
+			Instance: linodego.Instance{ID: 3},
+			Disks: map[int]linodego.InstanceDisk{42: {
+				ID: 42, Created: &now, Updated: &now,
+			}},
 		}
 		disks, err := api.ListInstanceDisks(t.Context(), 3, nil)
 		require.NoError(t, err)
 		require.Len(t, disks, 1)
 		*disks[0].Created = time.Time{}
 		*disks[0].Updated = time.Time{}
-		require.NotEqual(t, time.Unix(100, 0), *api.instanceDisks[42].Created)
-		require.NotEqual(t, time.Unix(100, 0), *api.instanceDisks[42].Updated)
+		require.NotEqual(t, time.Unix(100, 0), *api.instances[3].Disks[42].Created)
+		require.NotEqual(t, time.Unix(100, 0), *api.instances[3].Disks[42].Updated)
 	})
 
 	t.Run("region", func(t *testing.T) {

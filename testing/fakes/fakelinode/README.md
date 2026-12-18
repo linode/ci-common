@@ -9,9 +9,9 @@ options. A nonempty filter returns an error because filtering is not implemented
 
 ## Helper methods
 
-* `Inject` adds an instance, volume, `fakelinode.InstanceDisk` (including its parent `InstanceID`), or region. Duplicate injections return an error. The injected resource will have its `created` field set.
+* `Inject` adds a `fakelinode.Instance`, volume, or region. Duplicate injections return an error. Instances hold their disks and configs in maps keyed by ID. The injected resource will have its `created` field set.
 
-* `Mutate` modifies and returns an instance, volume, or `fakelinode.InstanceDisk`. The modified resource will have its `updated` field set. Returned volumes do not share nested state with the fake; instances and disks may.
+* `Mutate` modifies and returns an instance or volume. Use an instance callback to add or remove its disks and configs. The modified resource will have its `updated` field set. Returned volumes do not share nested state with the fake; instances may.
 
 * `Remove` deletes a resource using its type and ID. Removing a missing resource returns a Linode not-found error.
 
@@ -21,11 +21,30 @@ options. A nonempty filter returns an error because filtering is not implemented
 
 The adapter has no authentication and is intended for local tests only. State is shared by clients and reset when the process restarts. It seeds one region, `us-test`, with Linodes and Block Storage Encryption capabilities.
 
-Supported v4 endpoints are region list and get, and volume create, list, get, update, resize, and delete. List pagination is supported, but filtering is not. Unsupported endpoints return an error and are never forwarded to the real API. The fake creates volumes immediately active; it does not model all API defaults, validation, or asynchronous behavior. In particular, a volume created with no size retains size zero.
+Supported v4 endpoints are region list and get; instance create, get, and delete;
+instance configuration create; and volume create, list, get, update, resize,
+attach, and delete. Instance and configuration support is limited to the fields
+needed for volume attachment; config IDs are allocated per instance, and
+attachment does not update configuration devices.
+Deleting an instance detaches its volumes. List pagination is supported, but
+filtering is not. Unsupported endpoints return an error and are never forwarded
+to the real API. The fake creates volumes immediately active; it does not model
+all API defaults, validation, or asynchronous behavior. In particular, a volume
+created with no size retains size zero. The SDK's volume wait methods poll the
+volume get endpoint; there are no separate wait endpoints.
 
 ## Upstream integration
 
-Set `LINODEGO_PATH` to a local [linodego checkout](https://github.com/linode/linodego/tree/main/test) and pass a Go test name pattern to the runner:
+Set `LINODEGO_PATH` to a local [linodego checkout](https://github.com/linode/linodego/tree/main/test) and run the integration runner from the repository root:
+
+```sh
+LINODEGO_PATH=/path/to/linodego \
+  ./testing/fakes/fakelinode/integration/run.sh
+```
+
+By default, the runner selects the tests defined in the checkout's
+`test/integration/volumes_test.go`. Pass a Go test name pattern to select
+different tests:
 
 ```sh
 LINODEGO_PATH=/path/to/linodego \
@@ -34,4 +53,4 @@ LINODEGO_PATH=/path/to/linodego \
 
 The runner starts an adapter on an available loopback port, waits for it to be ready, and stops it afterward. It points linodego at the adapter, disables fixture mode, and supplies a dummy token; it does not use a real API token. It fails if no tests match. Some upstream tests include polling and sleeps, so they may be slow even with a local server. These tests exercise the linodego client, adapter, and fake together; individual upstream tests may make other network requests.
 
-The create smoke, encrypted create, list, get, update, and resize tests have been exercised against the adapter. Tests involving instances, configuration, or attachment need additional endpoints and fake behavior; the full upstream suite is not supported. For reproducible runs, use a checkout pinned to the desired upstream revision.
+The runner uses the checkout's tests unchanged. For reproducible runs, use a checkout pinned to the desired upstream revision. However, the full upstream suite is not supported due to an expired-context bug in `TestVolume_WaitForLinodeID`. To run a passing `TestVolume_WaitForLinodeID`, use a checkout of this [fixed fork branch](https://github.com/bmendozaka/linodego/tree/volume-test-expired-ctx).

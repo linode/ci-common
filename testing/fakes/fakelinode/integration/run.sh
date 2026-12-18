@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 || -z $1 ]]; then
-	printf 'Usage: LINODEGO_PATH=/path/to/linodego %s TEST_PATTERN\n' "$0" >&2
+if [[ $# -gt 1 || ($# -eq 1 && -z ${1:-}) ]]; then
+	printf 'Usage: LINODEGO_PATH=/path/to/linodego %s [TEST_PATTERN]\n' "$0" >&2
 	exit 2
 fi
 
@@ -14,6 +14,21 @@ fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$script_dir/../../../.." && pwd -P)
 linodego_path=$(cd -- "$LINODEGO_PATH" && pwd -P)
+volume_tests=$linodego_path/test/integration/volumes_test.go
+if [[ $# -eq 1 ]]; then
+	test_pattern=$1
+else
+	if [[ ! -f $volume_tests || ! -r $volume_tests ]]; then
+		printf 'Cannot read upstream volume tests: %s\n' "$volume_tests" >&2
+		exit 1
+	fi
+	test_names=$(sed -nE 's/^func[[:space:]]+(Test[A-Z][[:alnum:]_]*)[[:space:]]*\(.*/\1/p' "$volume_tests")
+	if [[ -z $test_names ]]; then
+		printf 'No test functions found in %s\n' "$volume_tests" >&2
+		exit 1
+	fi
+	test_pattern="^($(printf '%s\n' "$test_names" | paste -sd '|' -))$"
+fi
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/fakelinode-integration.XXXXXX")
 adapter_pid=
 
@@ -55,15 +70,15 @@ if [[ -z $address ]]; then
 	exit 1
 fi
 
-printf 'Running %s against fake API at http://%s\n' "$1" "$address"
+printf 'Running %s against fake API at http://%s\n' "$test_pattern" "$address"
 (
 	cd -- "$linodego_path/test"
 	unset LINODE_FIXTURE_MODE LINODE_CA
 	export LINODE_URL="http://$address" LINODE_API_VERSION=v4 LINODE_TOKEN=dummy LINODE_SPEND=0
-	go test ./integration -run "$1" -count=1 -v
+	go test ./integration -run "$test_pattern" -count=1 -v
 ) | tee "$tmpdir/test.log"
 
 if ! grep -q '^=== RUN ' "$tmpdir/test.log"; then
-	printf 'No tests matched %s\n' "$1" >&2
+	printf 'No tests matched %s\n' "$test_pattern" >&2
 	exit 1
 fi

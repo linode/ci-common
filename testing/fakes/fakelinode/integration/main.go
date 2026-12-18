@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/linode/ci-common/testing/fakes/fakelinode"
@@ -50,6 +51,146 @@ func main() {
 
 func newHandler(api *fakelinode.API) http.Handler {
 	mux := http.NewServeMux()
+
+	// Store a local mutex for incrementing instance IDs safely across concurrent requests
+	var mu sync.Mutex
+	var nextInstanceID int
+
+	mux.HandleFunc("/v4/linode/instances", func(w http.ResponseWriter, r *http.Request) {
+		if !allowMethod(w, r, http.MethodPost) {
+			return
+		}
+		opts, ok := decodeBody[linodego.InstanceCreateOptions](w, r)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		instances, err := api.ListInstances(r.Context(), nil)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		for {
+			nextInstanceID++
+			if !slices.ContainsFunc(instances, func(instance linodego.Instance) bool {
+				return instance.ID == nextInstanceID
+			}) {
+				break
+			}
+		}
+		status := linodego.InstanceRunning
+		if opts.Booted != nil && !*opts.Booted {
+			status = linodego.InstanceOffline
+		}
+		instance := fakelinode.Instance{
+			ID: nextInstanceID, Label: opts.Label, Region: opts.Region, Type: opts.Type,
+			Image: opts.Image, Tags: opts.Tags, Status: status,
+			InterfaceGeneration: opts.InterfaceGeneration, DiskEncryption: opts.DiskEncryption,
+		}
+		if err := api.Inject(instance); err != nil {
+			writeError(w, err)
+			return
+		}
+		created, err := api.Mutate(instance.ID, func(*fakelinode.Instance) {})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, responseInstance(created.Instance))
+	})
+
+	mux.HandleFunc("/v4/linode/instances/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !allowMethod(w, r, http.MethodGet, http.MethodDelete) {
+			return
+		}
+		id, ok := resourceID(w, r, "instance")
+		if !ok {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		instance, err := api.GetInstance(r.Context(), id)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, responseInstance(*instance))
+			return
+		}
+
+		// Delete Instance
+		volumes, err := api.ListInstanceVolumes(r.Context(), id, nil)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		for _, volume := range volumes {
+			if err := api.DetachVolume(r.Context(), volume.ID); err != nil {
+				writeError(w, err)
+				return
+			}
+			if _, err := api.Mutate(volume.ID, func(vol *linodego.Volume) { vol.LinodeLabel = "" }); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
+		if err := api.Remove(fakelinode.Instance{ID: id}); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct{}{})
+	})
+
+	mux.HandleFunc("/v4/linode/instances/{id}/configs", func(w http.ResponseWriter, r *http.Request) {
+		if !allowMethod(w, r, http.MethodPost) {
+			return
+		}
+		id, ok := resourceID(w, r, "instance")
+		if !ok {
+			return
+		}
+		opts, ok := decodeBody[linodego.InstanceConfigCreateOptions](w, r)
+		if !ok {
+			return
+		}
+		if _, err := api.GetInstance(r.Context(), id); err != nil {
+			writeError(w, err)
+			return
+		}
+		now := time.Now()
+		config := linodego.InstanceConfig{
+			Label: opts.Label, Comments: opts.Comments,
+			Devices: &opts.Devices, Helpers: opts.Helpers, MemoryLimit: opts.MemoryLimit,
+			Kernel: opts.Kernel, RunLevel: opts.RunLevel, VirtMode: opts.VirtMode,
+			Created: &now, Updated: &now,
+		}
+		if opts.RootDevice != nil {
+			config.RootDevice = *opts.RootDevice
+		}
+		if opts.InitRD != 0 {
+			config.InitRD = &opts.InitRD
+		}
+		_, err := api.Mutate(id, func(instance *fakelinode.Instance) {
+			if instance.Configs == nil {
+				instance.Configs = make(map[int]linodego.InstanceConfig)
+			}
+			for config.ID = 1; ; config.ID++ {
+				if _, exists := instance.Configs[config.ID]; !exists {
+					break
+				}
+			}
+			instance.Configs[config.ID] = config
+		})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, instanceConfigResponse{
+			InstanceConfig: config, Created: apiTime(config.Created), Updated: apiTime(config.Updated),
+		})
+	})
 
 	mux.HandleFunc("/v4/regions", func(w http.ResponseWriter, r *http.Request) {
 		if !allowMethod(w, r, http.MethodGet) {
@@ -184,11 +325,66 @@ func newHandler(api *fakelinode.API) http.Handler {
 		writeJSON(w, http.StatusOK, struct{}{})
 	})
 
+	mux.HandleFunc("/v4/volumes/{id}/attach", func(w http.ResponseWriter, r *http.Request) {
+		if !allowMethod(w, r, http.MethodPost) {
+			return
+		}
+		id, ok := volumeID(w, r)
+		if !ok {
+			return
+		}
+		opts, ok := decodeBody[linodego.VolumeAttachOptions](w, r)
+		if !ok {
+			return
+		}
+		if opts.LinodeID <= 0 {
+			writeAPIError(w, http.StatusBadRequest, "Invalid instance ID")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		instance, err := api.GetInstance(r.Context(), opts.LinodeID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if opts.ConfigID != 0 && !api.HasInstanceConfig(instance.ID, opts.ConfigID) {
+			writeAPIError(w, http.StatusNotFound, "Instance configuration not found")
+			return
+		}
+		if _, err := api.AttachVolume(r.Context(), id, &opts); err != nil {
+			writeError(w, err)
+			return
+		}
+		volume, err := api.Mutate(id, func(vol *linodego.Volume) { vol.LinodeLabel = instance.Label })
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, responseVolume(*volume))
+	})
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeAPIError(w, http.StatusNotFound, "Endpoint not implemented")
 	})
 
 	return mux
+}
+
+type instanceResponse struct {
+	linodego.Instance
+	Created *string `json:"created"`
+	Updated *string `json:"updated"`
+}
+
+func responseInstance(instance linodego.Instance) instanceResponse {
+	return instanceResponse{Instance: instance, Created: apiTime(instance.Created), Updated: apiTime(instance.Updated)}
+}
+
+type instanceConfigResponse struct {
+	linodego.InstanceConfig
+	Created *string `json:"created"`
+	Updated *string `json:"updated"`
 }
 
 type volumeResponse struct {
@@ -210,9 +406,13 @@ func apiTime(t *time.Time) *string {
 }
 
 func volumeID(w http.ResponseWriter, r *http.Request) (int, bool) {
+	return resourceID(w, r, "volume")
+}
+
+func resourceID(w http.ResponseWriter, r *http.Request, resource string) (int, bool) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || id <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "Invalid volume ID")
+		writeAPIError(w, http.StatusBadRequest, "Invalid "+resource+" ID")
 		return 0, false
 	}
 	return id, true

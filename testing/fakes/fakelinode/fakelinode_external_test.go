@@ -15,60 +15,81 @@ func TestInjectAndRemoveResources(t *testing.T) {
 	t.Parallel()
 
 	api := fakelinode.NewAPI()
-	instance := linodego.Instance{ID: 42, Label: "instance"}
-	volume := linodego.Volume{ID: 42, Label: "volume", Tags: []string{"original"}}
-	disk := fakelinode.InstanceDisk{InstanceDisk: linodego.InstanceDisk{ID: 42}, InstanceID: instance.ID}
-	region := linodego.Region{ID: "region", Label: "region"}
-	require.NoError(t, api.Inject(instance))
-	require.NoError(t, api.Inject(volume))
-	require.NoError(t, api.Inject(disk))
-	require.NoError(t, api.Inject(region))
 
-	volume.Tags[0] = "changed"
-	gotVolume, err := api.GetVolume(t.Context(), volume.ID)
-	require.NoError(t, err)
-	require.Equal(t, []string{"original"}, gotVolume.Tags)
-	gotInstance, err := api.GetInstance(t.Context(), instance.ID)
-	require.NoError(t, err)
-	require.Equal(t, instance.Label, gotInstance.Label)
-	disks, err := api.ListInstanceDisks(t.Context(), instance.ID, nil)
-	require.NoError(t, err)
-	require.Len(t, disks, 1)
-	require.Equal(t, disk.ID, disks[0].ID)
-	gotRegion, err := api.GetRegion(t.Context(), region.ID)
-	require.NoError(t, err)
-	require.Equal(t, region.Label, gotRegion.Label)
+	t.Run("instance", func(t *testing.T) {
+		disk := linodego.InstanceDisk{ID: 1}
+		instance := fakelinode.Instance{
+			ID:    42,
+			Label: "instance",
+			Disks: map[int]linodego.InstanceDisk{1: disk},
+		}
+		require.NoError(t, api.Inject(instance))
 
-	require.Error(t, api.Inject(linodego.Instance{ID: instance.ID, Label: "duplicate"}))
-	gotInstance, err = api.GetInstance(t.Context(), instance.ID)
-	require.NoError(t, err)
-	require.Equal(t, instance.Label, gotInstance.Label)
+		gotInstance, err := api.GetInstance(t.Context(), instance.ID)
+		require.NoError(t, err)
+		require.Equal(t, instance.Label, gotInstance.Label)
 
-	require.NoError(t, api.Remove(linodego.Instance{ID: instance.ID}))
-	_, err = api.GetInstance(t.Context(), instance.ID)
-	var apiErr *linodego.Error
-	require.ErrorAs(t, err, &apiErr)
-	require.Equal(t, http.StatusNotFound, apiErr.Code)
-	_, err = api.GetVolume(t.Context(), volume.ID)
-	require.NoError(t, err)
-	require.NoError(t, api.Remove(linodego.Volume{ID: volume.ID}))
-	require.NoError(t, api.Remove(fakelinode.InstanceDisk{InstanceDisk: linodego.InstanceDisk{ID: disk.ID}}))
-	require.NoError(t, api.Remove(linodego.Region{ID: region.ID}))
-	_, err = api.GetVolume(t.Context(), volume.ID)
-	require.ErrorAs(t, err, &apiErr)
-	require.Equal(t, http.StatusNotFound, apiErr.Code)
-	disks, err = api.ListInstanceDisks(t.Context(), instance.ID, nil)
-	require.NoError(t, err)
-	require.Empty(t, disks)
-	_, err = api.GetRegion(t.Context(), region.ID)
-	require.ErrorAs(t, err, &apiErr)
-	require.Equal(t, http.StatusNotFound, apiErr.Code)
-	for _, err := range []error{
-		api.Remove(instance), api.Remove(volume), api.Remove(disk), api.Remove(region),
-	} {
+		disks, err := api.ListInstanceDisks(t.Context(), instance.ID, nil)
+		require.NoError(t, err)
+		require.Len(t, disks, 1)
+		require.Equal(t, disk.ID, disks[0].ID)
+
+		require.Error(t, api.Inject(fakelinode.Instance{ID: instance.ID, Label: "duplicate"}))
+
+		_, err = api.Mutate(instance.ID, func(inst *fakelinode.Instance) {
+			inst.Disks = map[int]linodego.InstanceDisk{}
+		})
+		require.NoError(t, err)
+		disks, err = api.ListInstanceDisks(t.Context(), instance.ID, nil)
+		require.NoError(t, err)
+		require.Empty(t, disks)
+
+		require.NoError(t, api.Remove(fakelinode.Instance{ID: instance.ID}))
+		_, err = api.GetInstance(t.Context(), instance.ID)
+		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, http.StatusNotFound, apiErr.Code)
-	}
+
+		require.ErrorAs(t, api.Remove(instance), &apiErr)
+	})
+
+	t.Run("volume", func(t *testing.T) {
+		volume := linodego.Volume{ID: 42, Label: "volume", Tags: []string{"original"}}
+		require.NoError(t, api.Inject(volume))
+
+		volume.Tags[0] = "changed"
+		gotVolume, err := api.GetVolume(t.Context(), volume.ID)
+		require.NoError(t, err)
+		require.Equal(t, []string{"original"}, gotVolume.Tags)
+
+		_, err = api.GetVolume(t.Context(), volume.ID)
+		require.NoError(t, err)
+
+		require.NoError(t, api.Remove(linodego.Volume{ID: volume.ID}))
+		_, err = api.GetVolume(t.Context(), volume.ID)
+		var apiErr *linodego.Error
+		require.ErrorAs(t, err, &apiErr)
+		require.Equal(t, http.StatusNotFound, apiErr.Code)
+
+		require.ErrorAs(t, api.Remove(volume), &apiErr)
+	})
+
+	t.Run("region", func(t *testing.T) {
+		region := linodego.Region{ID: "region", Label: "region"}
+		require.NoError(t, api.Inject(region))
+
+		gotRegion, err := api.GetRegion(t.Context(), region.ID)
+		require.NoError(t, err)
+		require.Equal(t, region.Label, gotRegion.Label)
+
+		require.NoError(t, api.Remove(linodego.Region{ID: region.ID}))
+		_, err = api.GetRegion(t.Context(), region.ID)
+		var apiErr *linodego.Error
+		require.ErrorAs(t, err, &apiErr)
+		require.Equal(t, http.StatusNotFound, apiErr.Code)
+
+		require.ErrorAs(t, api.Remove(region), &apiErr)
+	})
 }
 
 func TestRemoveRetainsFaults(t *testing.T) {
