@@ -138,6 +138,8 @@ func TestFaultAfterCommit(t *testing.T) {
 
 	ctx := t.Context()
 	api := NewAPI()
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
 	injected := errors.New("response lost")
 	set := func(operation Operation) {
 		t.Helper()
@@ -159,13 +161,13 @@ func TestFaultAfterCommit(t *testing.T) {
 	set(ResizeVolume)
 	require.ErrorIs(t, api.ResizeVolume(ctx, id, linodego.VolumeResizeOptions{Size: 20}), injected)
 	set(AttachVolume)
-	_, err = api.AttachVolume(ctx, id, &linodego.VolumeAttachOptions{LinodeID: 7})
+	_, err = api.AttachVolume(ctx, id, &linodego.VolumeAttachOptions{LinodeID: instance.ID})
 	require.ErrorIs(t, err, injected)
 	volume, err := api.GetVolume(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "updated", volume.Label)
 	require.Equal(t, 20, volume.Size)
-	require.Equal(t, 7, *volume.LinodeID)
+	require.Equal(t, instance.ID, *volume.LinodeID)
 
 	set(CloneVolume)
 	_, err = api.CloneVolume(ctx, id, linodego.VolumeCloneOptions{Label: "clone"})

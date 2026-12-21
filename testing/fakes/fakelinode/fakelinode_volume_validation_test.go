@@ -1,0 +1,124 @@
+package fakelinode
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/linode/linodego/v3"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAttachVolumeValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		options       func(int) *linodego.VolumeAttachOptions
+		missingVolume bool
+		code          int
+	}{
+		{"nil options", func(int) *linodego.VolumeAttachOptions { return nil }, false, http.StatusBadRequest},
+		{"missing instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, false, http.StatusBadRequest},
+		{"zero instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{} }, false, http.StatusBadRequest},
+		{"missing instance and volume", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, true, http.StatusBadRequest},
+		{"missing volume", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, true, http.StatusNotFound},
+		{"valid instance", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, false, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := NewAPI()
+			instance, err := api.Inject(linodego.Instance{})
+			require.NoError(t, err)
+			volume, err := api.Inject(linodego.Volume{Label: "original", Tags: []string{"tag"}})
+			require.NoError(t, err)
+			id := volume.ID
+			if tc.missingVolume {
+				id += 100
+			}
+			result, err := api.AttachVolume(t.Context(), id, tc.options(instance.ID))
+			if tc.code == http.StatusOK {
+				require.NoError(t, err)
+				require.Equal(t, instance.ID, *result.LinodeID)
+			} else {
+				require.Nil(t, result)
+				var apiErr *linodego.Error
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, tc.code, apiErr.Code)
+			}
+			stored, err := api.GetVolume(t.Context(), volume.ID)
+			require.NoError(t, err)
+			if tc.code == http.StatusOK {
+				require.Equal(t, instance.ID, *stored.LinodeID)
+			} else {
+				require.Equal(t, *volume, *stored)
+			}
+		})
+	}
+}
+
+func TestDeleteVolumeRequiresDetach(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	volume, err := api.Inject(linodego.Volume{Label: "attached", LinodeID: &instance.ID, Tags: []string{"tag"}})
+	require.NoError(t, err)
+	err = api.DeleteVolume(t.Context(), volume.ID)
+	var apiErr *linodego.Error
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusBadRequest, apiErr.Code)
+	stored, err := api.GetVolume(t.Context(), volume.ID)
+	require.NoError(t, err)
+	require.Equal(t, *volume, *stored)
+	require.NoError(t, api.DetachVolume(t.Context(), volume.ID))
+	stored, err = api.GetVolume(t.Context(), volume.ID)
+	require.NoError(t, err)
+	require.Nil(t, stored.LinodeID)
+	require.Equal(t, volume.Label, stored.Label)
+	require.NoError(t, api.DetachVolume(t.Context(), volume.ID))
+	again, err := api.GetVolume(t.Context(), volume.ID)
+	require.NoError(t, err)
+	require.Equal(t, *stored, *again)
+	require.NoError(t, api.DeleteVolume(t.Context(), volume.ID))
+	_, err = api.GetVolume(t.Context(), volume.ID)
+	require.ErrorIs(t, err, errNotFound)
+	require.ErrorIs(t, api.DetachVolume(t.Context(), volume.ID), errNotFound)
+}
+
+func TestResizeVolumeRequiresIncrease(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		size    int
+		success bool
+	}{
+		{"negative", -1, false}, {"zero", 0, false}, {"smaller", 9, false}, {"equal", 10, false}, {"larger", 11, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := NewAPI()
+			volume, err := api.Inject(linodego.Volume{Size: 10, Label: "original", Tags: []string{"tag"}})
+			require.NoError(t, err)
+			err = api.ResizeVolume(t.Context(), volume.ID, linodego.VolumeResizeOptions{Size: tc.size})
+			if tc.success {
+				require.NoError(t, err)
+			} else {
+				var apiErr *linodego.Error
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.Code)
+			}
+			stored, err := api.GetVolume(t.Context(), volume.ID)
+			require.NoError(t, err)
+			if tc.success {
+				require.Equal(t, tc.size, stored.Size)
+				require.Equal(t, volume.Label, stored.Label)
+				require.Equal(t, volume.Tags, stored.Tags)
+				require.NotNil(t, stored.Updated)
+			} else {
+				require.Equal(t, *volume, *stored)
+			}
+		})
+	}
+}

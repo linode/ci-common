@@ -311,32 +311,47 @@ func (f *API) UpdateVolume(ctx context.Context, id int, opts linodego.VolumeUpda
 // AttachVolume attaches the volume to an instance.
 func (f *API) AttachVolume(ctx context.Context, id int, opts *linodego.VolumeAttachOptions) (*linodego.Volume, error) {
 	return withFault(ctx, f, AttachVolume, &id, nil, func() (*linodego.Volume, error) {
-		return f.assignVolume(id, &opts.LinodeID)
+		if opts == nil {
+			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "missing attach options"}
+		}
+
+		f.Lock()
+		defer f.Unlock()
+
+		if _, ok := f.instances[opts.LinodeID]; !ok {
+			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "instance not found"}
+		}
+
+		volume, ok := f.volumes[id]
+		if !ok {
+			return nil, errNotFound
+		}
+
+		volume.LinodeID = &opts.LinodeID
+
+		f.volumes[id] = cloneVolume(volume)
+
+		return &volume, nil
 	})
 }
 
 // DetachVolume detaches the volume from its instance.
 func (f *API) DetachVolume(ctx context.Context, id int) error {
 	return withFaultError(ctx, f, DetachVolume, &id, func() error {
-		_, err := f.assignVolume(id, nil)
-		return err
+		f.Lock()
+		defer f.Unlock()
+
+		volume, ok := f.volumes[id]
+		if !ok {
+			return errNotFound
+		}
+
+		volume.LinodeID = nil
+
+		f.volumes[id] = cloneVolume(volume)
+
+		return nil
 	})
-}
-
-func (f *API) assignVolume(volumeID int, instanceID *int) (*linodego.Volume, error) {
-	f.Lock()
-	defer f.Unlock()
-
-	volume, ok := f.volumes[volumeID]
-	if !ok {
-		return nil, errNotFound
-	}
-
-	volume.LinodeID = instanceID
-
-	f.volumes[volumeID] = cloneVolume(volume)
-
-	return &volume, nil
 }
 
 // WaitForVolumeLinodeID waits until the volume has the specified instance ID.
@@ -419,8 +434,13 @@ func (f *API) DeleteVolume(ctx context.Context, id int) error {
 		f.Lock()
 		defer f.Unlock()
 
-		if _, ok := f.volumes[id]; !ok {
+		volume, ok := f.volumes[id]
+		if !ok {
 			return errNotFound
+		}
+
+		if volume.LinodeID != nil {
+			return &linodego.Error{Code: http.StatusBadRequest, Message: "volume must be detached before deletion"}
 		}
 
 		delete(f.volumes, id)
@@ -438,6 +458,10 @@ func (f *API) ResizeVolume(ctx context.Context, id int, opts linodego.VolumeResi
 		volume, ok := f.volumes[id]
 		if !ok {
 			return errNotFound
+		}
+
+		if opts.Size <= volume.Size {
+			return &linodego.Error{Code: http.StatusBadRequest, Message: "volume size can only be increased"}
 		}
 
 		volume.Size = opts.Size

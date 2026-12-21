@@ -528,7 +528,9 @@ func TestVolumeWriteOwnership(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"updated"}, volume.Tags)
 
-	opts := &linodego.VolumeAttachOptions{LinodeID: 5}
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	opts := &linodego.VolumeAttachOptions{LinodeID: instance.ID}
 	attached, err := api.AttachVolume(t.Context(), created.ID, opts)
 	require.NoError(t, err)
 	opts.LinodeID = 6
@@ -536,7 +538,7 @@ func TestVolumeWriteOwnership(t *testing.T) {
 
 	volume, err = api.GetVolume(t.Context(), created.ID)
 	require.NoError(t, err)
-	require.Equal(t, 5, *volume.LinodeID)
+	require.Equal(t, instance.ID, *volume.LinodeID)
 }
 
 func TestReturnedVolumeDoesNotShareConcurrentState(t *testing.T) {
@@ -625,6 +627,8 @@ func TestConcurrentVolumeUpdates(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
 	for i := range 100 {
 		volume, err := api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{})
 		require.NoError(t, err)
@@ -641,7 +645,7 @@ func TestConcurrentVolumeUpdates(t *testing.T) {
 		}()
 		go func() {
 			<-start
-			_, err := api.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{LinodeID: 42})
+			_, err := api.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{LinodeID: instance.ID})
 			results <- err
 		}()
 		close(start)
@@ -654,7 +658,7 @@ func TestConcurrentVolumeUpdates(t *testing.T) {
 		require.Equal(t, "updated", got.Label)
 		require.Equal(t, i+10, got.Size)
 		require.NotNil(t, got.LinodeID)
-		require.Equal(t, 42, *got.LinodeID)
+		require.Equal(t, instance.ID, *got.LinodeID)
 	}
 }
 
@@ -662,6 +666,8 @@ func TestConcurrentVolumeUpdateAndDelete(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
 	for range 100 {
 		volume, err := api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{})
 		require.NoError(t, err)
@@ -678,11 +684,11 @@ func TestConcurrentVolumeUpdateAndDelete(t *testing.T) {
 		}()
 		go func() {
 			<-start
-			_, err := api.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{LinodeID: 42})
+			_, err := api.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{LinodeID: instance.ID})
 			results <- err
 		}()
 		close(start)
-		require.NoError(t, api.DeleteVolume(t.Context(), volume.ID))
+		deleteErr := api.DeleteVolume(t.Context(), volume.ID)
 		for range 3 {
 			if err := <-results; err != nil {
 				var apiErr *linodego.Error
@@ -691,6 +697,17 @@ func TestConcurrentVolumeUpdateAndDelete(t *testing.T) {
 			}
 		}
 
+		if deleteErr != nil {
+			var apiErr *linodego.Error
+			require.ErrorAs(t, deleteErr, &apiErr)
+			require.Equal(t, http.StatusBadRequest, apiErr.Code)
+			got, err := api.GetVolume(t.Context(), volume.ID)
+			require.NoError(t, err)
+			require.NotNil(t, got.LinodeID)
+			require.Equal(t, instance.ID, *got.LinodeID)
+			require.NoError(t, api.DetachVolume(t.Context(), volume.ID))
+			require.NoError(t, api.DeleteVolume(t.Context(), volume.ID))
+		}
 		_, err = api.GetVolume(t.Context(), volume.ID)
 		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)
@@ -702,8 +719,10 @@ func TestMissingVolumeMutations(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
 	_, updateErr := api.UpdateVolume(t.Context(), 42, linodego.VolumeUpdateOptions{Label: "updated"})
-	_, attachErr := api.AttachVolume(t.Context(), 42, &linodego.VolumeAttachOptions{LinodeID: 1})
+	_, attachErr := api.AttachVolume(t.Context(), 42, &linodego.VolumeAttachOptions{LinodeID: instance.ID})
 	for _, err := range []error{
 		updateErr,
 		attachErr,
