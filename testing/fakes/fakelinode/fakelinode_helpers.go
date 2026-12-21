@@ -7,126 +7,305 @@ import (
 	"github.com/linode/linodego/v3"
 )
 
-// MutableResource identifies the resources that can be changed through Mutate.
 type MutableResource interface {
-	Instance | linodego.Volume
+	linodego.Instance | linodego.Volume | linodego.InstanceDisk | linodego.InstanceConfig
 }
-
-// Mutate atomically applies mut to an existing instance or volume
-// and returns the modified resource. Returned volumes do not share nested state
-// with the fake; instances may. It returns a Linode API not-found error
-// if the resource does not exist.
-// The callback must not call methods on f or use the resource after it returns.
-func (f *API) Mutate[T MutableResource](id int, mut func(*T)) (*T, error) {
-	if mut == nil {
-		return nil, fmt.Errorf("mutation callback must not be nil")
-	}
-
-	now := time.Now()
-
-	f.Lock()
-	defer f.Unlock()
-
-	var result any
-	var err error
-
-	switch mut := any(mut).(type) {
-	case func(*Instance):
-		timedMut := func(inst *Instance) { mut(inst); inst.Updated = &now }
-		result, err = mutateResource(f.instances, id, timedMut, nil)
-	case func(*linodego.Volume):
-		timedMut := func(vol *linodego.Volume) { mut(vol); vol.Updated = &now }
-		result, err = mutateResource(f.volumes, id, timedMut, cloneVolume)
-	default:
-		return nil, fmt.Errorf("unsupported resource mutation type %T", mut)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	// The type switch above does not narrow the type parameter T.
-	mutated, ok := result.(*T)
-	if !ok {
-		return nil, fmt.Errorf("unexpected mutated resource type %T", result)
-	}
-
-	return mutated, nil
-}
-
-func mutateResource[T any](resources map[int]T, id int, mut func(*T), clone func(T) T) (*T, error) {
-	resource, ok := resources[id]
-	if !ok {
-		return nil, errNotFound
-	}
-	if clone != nil {
-		resource = clone(resource)
-	}
-	mut(&resource)
-	if clone != nil {
-		resources[id] = clone(resource)
-	} else {
-		resources[id] = resource
-	}
-	return &resource, nil
-}
-
-// InjectableResource identifies the resources that can be injected or removed.
 type InjectableResource interface {
 	MutableResource | linodego.Region
 }
 
-// Inject adds a resource using its ID. It returns an error if the ID already
-// exists for that resource type. Only volumes are deep copied.
-func (f *API) Inject[T InjectableResource](resource T) error {
+// Get returns an isolated copy of the resource identified by its type and ID.
+// IDs must be positive, or nonempty for regions. Other fields are ignored.
+// A missing resource returns a Linode API not-found error.
+func (f *API) Get[T InjectableResource](resource T) (*T, error) {
+	f.RLock()
+	defer f.RUnlock()
+	var result any
+	switch value := any(resource).(type) {
+	case linodego.Instance:
+		if value.ID <= 0 {
+			return nil, fmt.Errorf("instance ID must be positive")
+		}
+		stored, ok := f.instances[value.ID]
+		if !ok {
+			return nil, errNotFound
+		}
+		stored = cloneInstance(stored)
+		result = &stored
+	case linodego.InstanceDisk:
+		if value.ID <= 0 {
+			return nil, fmt.Errorf("disk ID must be positive")
+		}
+		stored, ok := f.disks[value.ID]
+		if !ok {
+			return nil, errNotFound
+		}
+		stored = cloneDisk(stored)
+		result = &stored
+	case linodego.InstanceConfig:
+		if value.ID <= 0 {
+			return nil, fmt.Errorf("config ID must be positive")
+		}
+		stored, ok := f.configs[value.ID]
+		if !ok {
+			return nil, errNotFound
+		}
+		stored = cloneConfig(stored)
+		result = &stored
+	case linodego.Volume:
+		if value.ID <= 0 {
+			return nil, fmt.Errorf("volume ID must be positive")
+		}
+		stored, ok := f.volumes[value.ID]
+		if !ok {
+			return nil, errNotFound
+		}
+		stored = cloneVolume(stored)
+		result = &stored
+	case linodego.Region:
+		if value.ID == "" {
+			return nil, fmt.Errorf("region ID must not be empty")
+		}
+		stored, ok := f.regions[value.ID]
+		if !ok {
+			return nil, errNotFound
+		}
+		stored = cloneRegion(stored)
+		result = &stored
+	}
+	return result.(*T), nil
+}
+
+// Mutate updates an existing resource using an isolated working copy. Callbacks
+// must not call methods on f or retain their argument after returning.
+// Child mutations are selected by their globally unique ID; their parent cannot be changed.
+func (f *API) Mutate[T MutableResource](id int, mut func(*T)) (*T, error) {
+	if mut == nil {
+		return nil, fmt.Errorf("mutation callback must not be nil")
+	}
+	f.Lock()
+	defer f.Unlock()
 	now := time.Now()
+	var result any
+	switch callback := any(mut).(type) {
+	case func(*linodego.Instance):
+		instance, ok := f.instances[id]
+		if !ok {
+			return nil, errNotFound
+		}
+		created := clonePointer(instance.Created)
+		instance = cloneInstance(instance)
+		callback(&instance)
+		if instance.ID != id {
+			return nil, fmt.Errorf("cannot change instance ID")
+		}
+		instance.Created, instance.Updated = created, &now
+		f.instances[id] = cloneInstance(instance)
+		result = &instance
+	case func(*linodego.InstanceDisk):
+		disk, ok := f.disks[id]
+		if !ok {
+			return nil, errNotFound
+		}
+		created := clonePointer(disk.Created)
+		disk = cloneDisk(disk)
+		callback(&disk)
+		if disk.ID != id {
+			return nil, fmt.Errorf("cannot change disk ID")
+		}
+		disk.Created = created
+		f.disks[id] = cloneDisk(disk)
+		result = &disk
+	case func(*linodego.InstanceConfig):
+		config, ok := f.configs[id]
+		if !ok {
+			return nil, errNotFound
+		}
+		created := clonePointer(config.Created)
+		config = cloneConfig(config)
+		callback(&config)
+		if config.ID != id {
+			return nil, fmt.Errorf("cannot change config ID")
+		}
+		config.Created = created
+		f.configs[id] = cloneConfig(config)
+		result = &config
+	case func(*linodego.Volume):
+		volume, ok := f.volumes[id]
+		if !ok {
+			return nil, errNotFound
+		}
+		created := clonePointer(volume.Created)
+		volume = cloneVolume(volume)
+		callback(&volume)
+		if volume.ID != id {
+			return nil, fmt.Errorf("cannot change volume ID")
+		}
+		volume.Created, volume.Updated = created, &now
+		f.volumes[id] = cloneVolume(volume)
+		result = &volume
+	}
+	return result.(*T), nil
+}
+
+func nextID[V any](next *int, resources map[int]V) int {
+	for {
+		*next++
+		if _, exists := resources[*next]; !exists {
+			return *next
+		}
+	}
+}
+
+// InjectOption configures associations for a resource being injected.
+type InjectOption func(*injectOptions) error
+
+type injectOptions struct {
+	instanceID  int
+	hasInstance bool
+}
+
+// WithInstance associates an injected disk or config with an existing instance.
+func WithInstance(id int) InjectOption {
+	return func(opts *injectOptions) error {
+		if opts.hasInstance {
+			return fmt.Errorf("instance option supplied more than once")
+		}
+		if id <= 0 {
+			return fmt.Errorf("instance ID must be positive")
+		}
+		opts.instanceID, opts.hasInstance = id, true
+		return nil
+	}
+}
+
+// Inject creates a resource with a fake-allocated ID and returns it. Explicit
+// resource IDs are rejected. Disks and configs require exactly one WithInstance.
+func (f *API) Inject[T InjectableResource](resource T, options ...InjectOption) (*T, error) {
+	var opts injectOptions
+	for _, option := range options {
+		if option == nil {
+			return nil, fmt.Errorf("inject option must not be nil")
+		}
+		if err := option(&opts); err != nil {
+			return nil, err
+		}
+	}
+	switch any(resource).(type) {
+	case linodego.InstanceDisk, linodego.InstanceConfig:
+		if !opts.hasInstance {
+			return nil, fmt.Errorf("instance option is required")
+		}
+	default:
+		if opts.hasInstance {
+			return nil, fmt.Errorf("instance option is not supported for %T", resource)
+		}
+	}
 
 	f.Lock()
 	defer f.Unlock()
-
-	switch resource := any(resource).(type) {
-	case Instance:
-		resource.Created = &now
-		return injectResource(f.instances, resource.ID, resource)
+	now := time.Now()
+	var result any
+	switch value := any(resource).(type) {
+	case linodego.Instance:
+		if value.ID != 0 {
+			return nil, fmt.Errorf("instance ID must be zero")
+		}
+		value.ID = nextID(&f.nextInstanceID, f.instances)
+		value.Created = &now
+		f.instances[value.ID] = cloneInstance(value)
+		result = &value
+	case linodego.InstanceDisk:
+		if value.ID != 0 {
+			return nil, fmt.Errorf("disk ID must be zero")
+		}
+		if _, ok := f.instances[opts.instanceID]; !ok {
+			return nil, errNotFound
+		}
+		value.ID = nextID(&f.nextDiskID, f.disks)
+		f.disks[value.ID] = cloneDisk(value)
+		f.diskInstances[value.ID] = opts.instanceID
+		result = &value
+	case linodego.InstanceConfig:
+		if value.ID != 0 {
+			return nil, fmt.Errorf("config ID must be zero")
+		}
+		if _, ok := f.instances[opts.instanceID]; !ok {
+			return nil, errNotFound
+		}
+		value.ID = nextID(&f.nextConfigID, f.configs)
+		f.configs[value.ID] = cloneConfig(value)
+		f.configInstances[value.ID] = opts.instanceID
+		result = &value
 	case linodego.Volume:
-		resource.Created = &now
-		return injectResource(f.volumes, resource.ID, cloneVolume(resource))
+		if value.ID != 0 {
+			return nil, fmt.Errorf("volume ID must be zero")
+		}
+		value.ID = nextID(&f.nextVolumeID, f.volumes)
+		value.Created = &now
+		f.volumes[value.ID] = cloneVolume(value)
+		result = &value
 	case linodego.Region:
-		return injectResource(f.regions, resource.ID, resource)
-	default:
-		return fmt.Errorf("unsupported resource type %T", resource)
+		if value.ID != "" {
+			return nil, fmt.Errorf("region ID must be empty")
+		}
+		for {
+			f.nextRegionID++
+			value.ID = fmt.Sprintf("region-%d", f.nextRegionID)
+			if _, exists := f.regions[value.ID]; !exists {
+				break
+			}
+		}
+		f.regions[value.ID] = cloneRegion(value)
+		result = &value
 	}
+	return result.(*T), nil
 }
 
-func injectResource[K comparable, V any](resources map[K]V, id K, resource V) error {
-	if _, exists := resources[id]; exists {
-		return fmt.Errorf("resource with ID %v already exists", id)
-	}
-	resources[id] = resource
-	return nil
-}
-
-// Remove removes a resource by its type and ID. It returns a Linode API
-// not-found error if the resource does not exist. Fault rules are unchanged.
+// Remove removes an existing resource. Fault rules are unchanged.
 func (f *API) Remove[T InjectableResource](resource T) error {
 	f.Lock()
 	defer f.Unlock()
-
-	switch resource := any(resource).(type) {
-	case Instance:
-		return removeResource(f.instances, resource.ID)
+	switch value := any(resource).(type) {
+	case linodego.Instance:
+		if _, ok := f.instances[value.ID]; !ok {
+			return errNotFound
+		}
+		for id, parent := range f.diskInstances {
+			if parent == value.ID {
+				delete(f.disks, id)
+				delete(f.diskInstances, id)
+			}
+		}
+		for id, parent := range f.configInstances {
+			if parent == value.ID {
+				delete(f.configs, id)
+				delete(f.configInstances, id)
+			}
+		}
+		delete(f.instances, value.ID)
+	case linodego.InstanceDisk:
+		if _, ok := f.disks[value.ID]; !ok {
+			return errNotFound
+		}
+		delete(f.disks, value.ID)
+		delete(f.diskInstances, value.ID)
+	case linodego.InstanceConfig:
+		if _, ok := f.configs[value.ID]; !ok {
+			return errNotFound
+		}
+		delete(f.configs, value.ID)
+		delete(f.configInstances, value.ID)
 	case linodego.Volume:
-		return removeResource(f.volumes, resource.ID)
+		if _, ok := f.volumes[value.ID]; !ok {
+			return errNotFound
+		}
+		delete(f.volumes, value.ID)
 	case linodego.Region:
-		return removeResource(f.regions, resource.ID)
-	default:
-		return fmt.Errorf("unsupported resource type %T", resource)
+		if _, ok := f.regions[value.ID]; !ok {
+			return errNotFound
+		}
+		delete(f.regions, value.ID)
 	}
-}
-
-func removeResource[K comparable, V any](resources map[K]V, id K) error {
-	if _, exists := resources[id]; !exists {
-		return errNotFound
-	}
-	delete(resources, id)
 	return nil
 }

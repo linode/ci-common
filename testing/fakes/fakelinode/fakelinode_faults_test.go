@@ -38,6 +38,8 @@ func TestFaultBeforeEachOperation(t *testing.T) {
 		{NewEventPoller, func(f *API) error { _, err := f.NewEventPoller(ctx, nil, "", ""); return err }},
 	} {
 		t.Run(string(tc.name), func(t *testing.T) {
+			t.Parallel()
+
 			api := NewAPI()
 			require.NoError(t, api.InjectFault(FaultRule{Operation: tc.name, Err: injected, Times: 1}))
 			require.ErrorIs(t, tc.call(api), injected)
@@ -244,18 +246,24 @@ func TestFaultWaitForContext(t *testing.T) {
 func TestInvalidFaultRules(t *testing.T) {
 	t.Parallel()
 
-	api := NewAPI()
 	injected := errors.New("injected")
-	for _, rule := range []FaultRule{
-		{Operation: "Unknown", Err: injected},
-		{Operation: GetVolume, ResourceID: new(1), RegionID: new("region"), Err: injected},
-		{Operation: CreateVolume, ResourceID: new(1), Err: injected},
-		{Operation: GetVolume, Phase: FaultAfter, Err: injected},
-		{Operation: GetVolume, Phase: 2, Err: injected},
-		{Operation: GetVolume, Times: -1, Err: injected},
-		{Operation: GetVolume},
-		{Operation: GetVolume, Err: injected, WaitForContext: true},
+	for _, tc := range []struct {
+		name string
+		rule FaultRule
+	}{
+		{"unknown operation", FaultRule{Operation: "Unknown", Err: injected}},
+		{"conflicting selectors", FaultRule{Operation: GetVolume, ResourceID: new(1), RegionID: new("region"), Err: injected}},
+		{"unsupported selector", FaultRule{Operation: CreateVolume, ResourceID: new(1), Err: injected}},
+		{"post-commit read fault", FaultRule{Operation: GetVolume, Phase: FaultAfter, Err: injected}},
+		{"invalid phase", FaultRule{Operation: GetVolume, Phase: 2, Err: injected}},
+		{"negative count", FaultRule{Operation: GetVolume, Times: -1, Err: injected}},
+		{"no failure", FaultRule{Operation: GetVolume}},
+		{"conflicting failures", FaultRule{Operation: GetVolume, Err: injected, WaitForContext: true}},
 	} {
-		require.Error(t, api.InjectFault(rule))
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Error(t, NewAPI().InjectFault(tc.rule))
+		})
 	}
 }

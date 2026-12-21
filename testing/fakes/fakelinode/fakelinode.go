@@ -27,9 +27,14 @@ type API struct {
 	// share a single lock for access to all maps
 	sync.RWMutex
 
-	instances    map[int]Instance
-	volumes      map[int]linodego.Volume
-	nextVolumeID int
+	instances                                              map[int]linodego.Instance
+	volumes                                                map[int]linodego.Volume
+	disks                                                  map[int]linodego.InstanceDisk
+	configs                                                map[int]linodego.InstanceConfig
+	diskInstances                                          map[int]int
+	configInstances                                        map[int]int
+	nextInstanceID, nextDiskID, nextConfigID, nextRegionID int
+	nextVolumeID                                           int
 
 	regions map[string]linodego.Region
 
@@ -40,27 +45,25 @@ type API struct {
 // API implements the LinodeClient interface.
 var _ LinodeClient = &API{}
 
-type Instance struct {
-	linodego.Instance
-	Disks   map[int]linodego.InstanceDisk
-	Configs map[int]linodego.InstanceConfig
-}
-
 func NewAPI() *API {
 	return &API{
-		instances: make(map[int]Instance),
-		volumes:   make(map[int]linodego.Volume),
-		regions:   make(map[string]linodego.Region),
+		instances:       make(map[int]linodego.Instance),
+		volumes:         make(map[int]linodego.Volume),
+		disks:           make(map[int]linodego.InstanceDisk),
+		configs:         make(map[int]linodego.InstanceConfig),
+		diskInstances:   make(map[int]int),
+		configInstances: make(map[int]int),
+		regions:         make(map[string]linodego.Region),
 	}
 }
 
-// ListInstances returns the stored instances; nested fields may share state with the fake.
+// ListInstances returns deep clones of the stored instances.
 func (f *API) ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Instance, error) {
 	return withFault(ctx, f, ListInstances, nil, nil, func() ([]linodego.Instance, error) {
 		f.RLock()
 		instances := make([]linodego.Instance, 0, len(f.instances))
 		for _, instance := range f.instances {
-			instances = append(instances, instance.Instance)
+			instances = append(instances, cloneInstance(instance))
 		}
 		f.RUnlock()
 
@@ -84,23 +87,6 @@ func (f *API) ListVolumes(ctx context.Context, opts *linodego.ListOptions) ([]li
 	})
 }
 
-func cloneVolume(volume linodego.Volume) linodego.Volume {
-	volume.LinodeID = clonePointer(volume.LinodeID)
-	volume.Tags = slices.Clone(volume.Tags)
-	volume.Created = clonePointer(volume.Created)
-	volume.Updated = clonePointer(volume.Updated)
-	volume.Locks = slices.Clone(volume.Locks)
-	return volume
-}
-
-func clonePointer[T any](value *T) *T {
-	if value == nil {
-		return nil
-	}
-	copy := *value
-	return &copy
-}
-
 // ListInstanceVolumes returns deep clones of the volumes attached to the instance.
 func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.Volume, error) {
 	return withFault(ctx, f, ListInstanceVolumes, &id, nil, func() ([]linodego.Volume, error) {
@@ -118,18 +104,19 @@ func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.Li
 	})
 }
 
-// ListInstanceDisks returns stored disks; nested fields may share state with the fake.
+// ListInstanceDisks returns deep clones of the stored disks.
 func (f *API) ListInstanceDisks(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.InstanceDisk, error) {
 	return withFault(ctx, f, ListInstanceDisks, &id, nil, func() ([]linodego.InstanceDisk, error) {
 		f.RLock()
-		instance, ok := f.instances[id]
-		if !ok {
+		if _, ok := f.instances[id]; !ok {
 			f.RUnlock()
 			return nil, errNotFound
 		}
-		disks := make([]linodego.InstanceDisk, 0, len(instance.Disks))
-		for _, disk := range instance.Disks {
-			disks = append(disks, disk)
+		disks := make([]linodego.InstanceDisk, 0)
+		for diskID, disk := range f.disks {
+			if f.diskInstances[diskID] == id {
+				disks = append(disks, cloneDisk(disk))
+			}
 		}
 		f.RUnlock()
 
@@ -180,7 +167,7 @@ func paginate[T any](resources []T, opts *linodego.ListOptions, compare func(T, 
 	return resources, nil
 }
 
-// GetRegion returns the stored region; nested fields may share state with the fake.
+// GetRegion returns a deep clone of the stored region.
 func (f *API) GetRegion(ctx context.Context, id string) (*linodego.Region, error) {
 	return withFault(ctx, f, GetRegion, nil, &id, func() (*linodego.Region, error) {
 		f.RLock()
@@ -191,11 +178,12 @@ func (f *API) GetRegion(ctx context.Context, id string) (*linodego.Region, error
 			return nil, errNotFound
 		}
 
+		region = cloneRegion(region)
 		return &region, nil
 	})
 }
 
-// GetInstance returns a stored instance; nested fields may share state with the fake.
+// GetInstance returns a deep clone of the stored instance.
 func (f *API) GetInstance(ctx context.Context, id int) (*linodego.Instance, error) {
 	return withFault(ctx, f, GetInstance, &id, nil, func() (*linodego.Instance, error) {
 		f.RLock()
@@ -206,26 +194,22 @@ func (f *API) GetInstance(ctx context.Context, id int) (*linodego.Instance, erro
 			return nil, errNotFound
 		}
 
-		return &instance.Instance, nil
+		instance = cloneInstance(instance)
+		return &instance, nil
 	})
-}
-
-// HasInstanceConfig reports whether the configuration belongs to the instance.
-func (f *API) HasInstanceConfig(instanceID, configID int) bool {
-	f.RLock()
-	defer f.RUnlock()
-	instance, ok := f.instances[instanceID]
-	if !ok {
-		return false
-	}
-	_, ok = instance.Configs[configID]
-	return ok
 }
 
 // GetVolume returns a deep clone of the stored volume.
 func (f *API) GetVolume(ctx context.Context, id int) (*linodego.Volume, error) {
 	return withFault(ctx, f, GetVolume, &id, nil, func() (*linodego.Volume, error) {
 		return f.getVolume(ctx, id)
+	})
+}
+
+// CreateVolume creates a volume with the given options.
+func (f *API) CreateVolume(ctx context.Context, opts linodego.VolumeCreateOptions) (*linodego.Volume, error) {
+	return withFault(ctx, f, CreateVolume, nil, nil, func() (*linodego.Volume, error) {
+		return f.createVolume(ctx, opts)
 	})
 }
 
@@ -242,14 +226,14 @@ func (f *API) getVolume(_ context.Context, id int) (*linodego.Volume, error) {
 	return &volume, nil
 }
 
-// CreateVolume creates a volume with the given options.
-func (f *API) CreateVolume(ctx context.Context, opts linodego.VolumeCreateOptions) (*linodego.Volume, error) {
-	return withFault(ctx, f, CreateVolume, nil, nil, func() (*linodego.Volume, error) {
-		return f.createVolume(ctx, opts)
-	})
+func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions) (*linodego.Volume, error) {
+	f.Lock()
+	defer f.Unlock()
+	return createVolumeLocked(f, opts), nil
 }
 
-func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions) (*linodego.Volume, error) {
+// createVolumeLocked creates and inserts a volume with f locked.
+func createVolumeLocked(f *API, opts linodego.VolumeCreateOptions) *linodego.Volume {
 	// TODO: not all create options are handled; missing ConfigID and PersistAcrossBoots
 	volume := linodego.Volume{
 		Label:      opts.Label,
@@ -265,8 +249,6 @@ func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions)
 
 	now := time.Now()
 	volume.Created = &now
-
-	f.Lock()
 	for {
 		f.nextVolumeID++
 		if _, exists := f.volumes[f.nextVolumeID]; !exists {
@@ -275,27 +257,27 @@ func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions)
 	}
 	volume.ID = f.nextVolumeID
 	f.volumes[volume.ID] = cloneVolume(volume)
-	f.Unlock()
-
-	return &volume, nil
+	return &volume
 }
 
 // CloneVolume creates a volume by cloning the specified volume.
 // Cloned volumes are always detached from the original volume's instance.
 func (f *API) CloneVolume(ctx context.Context, id int, opts linodego.VolumeCloneOptions) (*linodego.Volume, error) {
 	return withFault(ctx, f, CloneVolume, &id, nil, func() (*linodego.Volume, error) {
-		original, err := f.getVolume(ctx, id)
-		if err != nil {
-			return nil, err
+		f.Lock()
+		defer f.Unlock()
+		original, ok := f.volumes[id]
+		if !ok {
+			return nil, errNotFound
 		}
-
-		return f.createVolume(ctx, linodego.VolumeCreateOptions{
+		original = cloneVolume(original)
+		return createVolumeLocked(f, linodego.VolumeCreateOptions{
 			Label:      opts.Label,
 			Region:     original.Region,
 			Size:       original.Size,
 			Tags:       original.Tags,
 			Encryption: original.Encryption,
-		})
+		}), nil
 	})
 }
 

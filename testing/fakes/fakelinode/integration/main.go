@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/linode/ci-common/testing/fakes/fakelinode"
@@ -24,20 +23,20 @@ func main() {
 	flag.Parse()
 
 	api := fakelinode.NewAPI()
-	if err := api.Inject(linodego.Region{
-		ID:     "us-test",
+	region, err := api.Inject(linodego.Region{
 		Status: "ok",
 		Capabilities: []string{
 			string(linodego.CapabilityLinodes),
 			string(linodego.CapabilityBlockStorageEncryption),
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		log.Fatal(err)
 	}
 
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           newHandler(api),
+		Handler:           newHandler(api, region.ID),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -49,12 +48,8 @@ func main() {
 	log.Fatal(server.Serve(listener))
 }
 
-func newHandler(api *fakelinode.API) http.Handler {
+func newHandler(api *fakelinode.API, regionID string) http.Handler {
 	mux := http.NewServeMux()
-
-	// Store a local mutex for incrementing instance IDs safely across concurrent requests
-	var mu sync.Mutex
-	var nextInstanceID int
 
 	mux.HandleFunc("/v4/linode/instances", func(w http.ResponseWriter, r *http.Request) {
 		if !allowMethod(w, r, http.MethodPost) {
@@ -64,40 +59,26 @@ func newHandler(api *fakelinode.API) http.Handler {
 		if !ok {
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		instances, err := api.ListInstances(r.Context(), nil)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		for {
-			nextInstanceID++
-			if !slices.ContainsFunc(instances, func(instance linodego.Instance) bool {
-				return instance.ID == nextInstanceID
-			}) {
-				break
-			}
-		}
 		status := linodego.InstanceRunning
 		if opts.Booted != nil && !*opts.Booted {
 			status = linodego.InstanceOffline
 		}
-		instance := fakelinode.Instance{
-			ID: nextInstanceID, Label: opts.Label, Region: opts.Region, Type: opts.Type,
+		instance := linodego.Instance{
+			Label: opts.Label, Region: opts.Region, Type: opts.Type,
 			Image: opts.Image, Tags: opts.Tags, Status: status,
 			InterfaceGeneration: opts.InterfaceGeneration, DiskEncryption: opts.DiskEncryption,
 		}
-		if err := api.Inject(instance); err != nil {
-			writeError(w, err)
-			return
-		}
-		created, err := api.Mutate(instance.ID, func(*fakelinode.Instance) {})
+		injected, err := api.Inject(instance)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, responseInstance(created.Instance))
+		created, err := api.Mutate(injected.ID, func(*linodego.Instance) {})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, responseInstance(*created))
 	})
 
 	mux.HandleFunc("/v4/linode/instances/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -108,19 +89,19 @@ func newHandler(api *fakelinode.API) http.Handler {
 		if !ok {
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		instance, err := api.GetInstance(r.Context(), id)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
 		if r.Method == http.MethodGet {
+			instance, err := api.GetInstance(r.Context(), id)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
 			writeJSON(w, http.StatusOK, responseInstance(*instance))
 			return
 		}
-
-		// Delete Instance
+		if _, err := api.GetInstance(r.Context(), id); err != nil {
+			writeError(w, err)
+			return
+		}
 		volumes, err := api.ListInstanceVolumes(r.Context(), id, nil)
 		if err != nil {
 			writeError(w, err)
@@ -136,7 +117,7 @@ func newHandler(api *fakelinode.API) http.Handler {
 				return
 			}
 		}
-		if err := api.Remove(fakelinode.Instance{ID: id}); err != nil {
+		if err := api.Remove(linodego.Instance{ID: id}); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -172,23 +153,13 @@ func newHandler(api *fakelinode.API) http.Handler {
 		if opts.InitRD != 0 {
 			config.InitRD = &opts.InitRD
 		}
-		_, err := api.Mutate(id, func(instance *fakelinode.Instance) {
-			if instance.Configs == nil {
-				instance.Configs = make(map[int]linodego.InstanceConfig)
-			}
-			for config.ID = 1; ; config.ID++ {
-				if _, exists := instance.Configs[config.ID]; !exists {
-					break
-				}
-			}
-			instance.Configs[config.ID] = config
-		})
+		created, err := api.Inject(config, fakelinode.WithInstance(id))
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, instanceConfigResponse{
-			InstanceConfig: config, Created: apiTime(config.Created), Updated: apiTime(config.Updated),
+			InstanceConfig: *created, Created: apiTime(created.Created), Updated: apiTime(created.Updated),
 		})
 	})
 
@@ -200,7 +171,7 @@ func newHandler(api *fakelinode.API) http.Handler {
 		if !ok {
 			return
 		}
-		region, err := api.GetRegion(r.Context(), "us-test")
+		region, err := api.GetRegion(r.Context(), regionID)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -248,10 +219,7 @@ func newHandler(api *fakelinode.API) http.Handler {
 				writeError(w, err)
 				return
 			}
-			// Set status to active following successful creation
-			volume, err = api.Mutate(volume.ID, func(vol *linodego.Volume) {
-				vol.Status = linodego.VolumeActive
-			})
+			volume, err = api.Mutate(volume.ID, func(vol *linodego.Volume) { vol.Status = linodego.VolumeActive })
 			if err != nil {
 				writeError(w, err)
 				return
@@ -314,11 +282,7 @@ func newHandler(api *fakelinode.API) http.Handler {
 			writeError(w, err)
 			return
 		}
-		// Set status to active following successful resize
-		_, err := api.Mutate(id, func(vol *linodego.Volume) {
-			vol.Status = linodego.VolumeActive
-		})
-		if err != nil {
+		if _, err := api.Mutate(id, func(vol *linodego.Volume) { vol.Status = linodego.VolumeActive }); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -341,16 +305,16 @@ func newHandler(api *fakelinode.API) http.Handler {
 			writeAPIError(w, http.StatusBadRequest, "Invalid instance ID")
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
 		instance, err := api.GetInstance(r.Context(), opts.LinodeID)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		if opts.ConfigID != 0 && !api.HasInstanceConfig(instance.ID, opts.ConfigID) {
-			writeAPIError(w, http.StatusNotFound, "Instance configuration not found")
-			return
+		if opts.ConfigID != 0 {
+			if _, err := api.Get(linodego.InstanceConfig{ID: opts.ConfigID}); err != nil {
+				writeAPIError(w, http.StatusNotFound, "Instance configuration not found")
+				return
+			}
 		}
 		if _, err := api.AttachVolume(r.Context(), id, &opts); err != nil {
 			writeError(w, err)

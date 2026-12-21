@@ -47,8 +47,9 @@ func TestListVolumesPagination(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	for _, id := range []int{5, 2, 4, 1, 3} {
-		require.NoError(t, api.Inject(linodego.Volume{ID: id}))
+	for range 5 {
+		_, err := api.Inject(linodego.Volume{})
+		require.NoError(t, err)
 	}
 	for _, tc := range []struct {
 		name        string
@@ -65,6 +66,8 @@ func TestListVolumesPagination(t *testing.T) {
 		{"large page", &linodego.ListOptions{PageSize: 2, PageOptions: &linodego.PageOptions{Page: math.MaxInt}}, []int{}, math.MaxInt, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			volumes, err := api.ListVolumes(t.Context(), tc.options)
 			require.NoError(t, err)
 			ids := make([]int, 0, len(volumes))
@@ -92,7 +95,8 @@ func TestListVolumesPaginationDefaultsAndErrors(t *testing.T) {
 	require.Equal(t, &linodego.PageOptions{Page: 1}, opts.PageOptions)
 
 	for id := 1; id <= 101; id++ {
-		require.NoError(t, api.Inject(linodego.Volume{ID: id}))
+		_, err := api.Inject(linodego.Volume{})
+		require.NoError(t, err)
 	}
 	opts = &linodego.ListOptions{}
 	volumes, err = api.ListVolumes(t.Context(), opts)
@@ -117,19 +121,21 @@ func TestOtherListMethodsPagination(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	for _, id := range []int{3, 1, 2} {
-		require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: id}}))
-		require.NoError(t, api.Inject(linodego.Volume{ID: id, LinodeID: new(5), Tags: []string{"original"}}))
+	for range 3 {
+		_, err := api.Inject(linodego.Instance{})
+		require.NoError(t, err)
+		_, err = api.Inject(linodego.Volume{LinodeID: new(5), Tags: []string{"original"}})
+		require.NoError(t, err)
 	}
-	require.NoError(t, api.Inject(linodego.Volume{ID: 4, LinodeID: new(6)}))
-	require.NoError(t, api.Inject(linodego.Volume{ID: 5}))
-	_, err := api.Mutate(1, func(instance *Instance) {
-		instance.Disks = map[int]linodego.InstanceDisk{1: {ID: 1}, 2: {ID: 2}, 3: {ID: 3}}
-	})
+	_, err := api.Inject(linodego.Volume{LinodeID: new(6)})
 	require.NoError(t, err)
-	_, err = api.Mutate(2, func(instance *Instance) {
-		instance.Disks = map[int]linodego.InstanceDisk{4: {ID: 4}}
-	})
+	_, err = api.Inject(linodego.Volume{})
+	require.NoError(t, err)
+	for range 3 {
+		_, err = api.Inject(linodego.InstanceDisk{}, WithInstance(1))
+		require.NoError(t, err)
+	}
+	_, err = api.Inject(linodego.InstanceDisk{}, WithInstance(2))
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -162,6 +168,8 @@ func TestOtherListMethodsPagination(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			ids, err := tc.list(nil)
 			require.NoError(t, err)
 			require.Equal(t, []int{1, 2, 3}, ids)
@@ -204,6 +212,8 @@ func TestOtherListMethodsPagination(t *testing.T) {
 }
 
 func TestListInstanceDisksMissingInstance(t *testing.T) {
+	t.Parallel()
+
 	api := NewAPI()
 	_, err := api.ListInstanceDisks(t.Context(), 42, nil)
 	require.ErrorIs(t, err, errNotFound)
@@ -215,20 +225,16 @@ func TestMutate(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	api.instances[42] = Instance{
-		Instance: linodego.Instance{ID: 42, Status: linodego.InstanceBooting},
-		Disks:    map[int]linodego.InstanceDisk{42: {ID: 42, Status: linodego.DiskNotReady}},
-	}
+	api.instances[42] = linodego.Instance{ID: 42, Status: linodego.InstanceBooting}
+	api.disks[42] = linodego.InstanceDisk{ID: 42, Status: linodego.DiskNotReady}
+	api.diskInstances[42] = 42
 	api.volumes[42] = testVolume()
 
-	mutatedInstance, err := api.Mutate(42, func(instance *Instance) {
-		instance.Status = linodego.InstanceRunning
-		disk := instance.Disks[42]
-		disk.Status = linodego.DiskReady
-		instance.Disks[42] = disk
-	})
+	mutatedInstance, err := api.Mutate(42, func(instance *linodego.Instance) { instance.Status = linodego.InstanceRunning })
 	require.NoError(t, err)
 	require.Equal(t, linodego.InstanceRunning, mutatedInstance.Status)
+	_, err = api.Mutate(42, func(disk *linodego.InstanceDisk) { disk.Status = linodego.DiskReady })
+	require.NoError(t, err)
 	require.NotNil(t, mutatedInstance.Updated)
 	mutatedVolume, err := api.Mutate(42, func(volume *linodego.Volume) {
 		volume.Status = linodego.VolumeActive
@@ -254,48 +260,54 @@ func TestInstanceConfigOwnership(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	require.False(t, api.HasInstanceConfig(1, 1))
-	require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: 1}}))
-	require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: 2}}))
-	_, err := api.Mutate(1, func(instance *Instance) {
-		instance.Configs = map[int]linodego.InstanceConfig{1: {ID: 1, Label: "config"}}
-	})
+	first, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	require.True(t, api.HasInstanceConfig(1, 1))
-	require.Equal(t, "config", api.instances[1].Configs[1].Label)
-	require.False(t, api.HasInstanceConfig(2, 1))
-	_, err = api.Mutate(1, func(instance *Instance) { delete(instance.Configs, 1) })
+	second, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	require.False(t, api.HasInstanceConfig(1, 1))
-	require.NoError(t, api.Remove(Instance{Instance: linodego.Instance{ID: 1}}))
-	require.NoError(t, api.Inject(Instance{Instance: linodego.Instance{ID: 1}}))
-	require.False(t, api.HasInstanceConfig(1, 1))
+	config, err := api.Inject(linodego.InstanceConfig{Label: "config"}, WithInstance(first.ID))
+	require.NoError(t, err)
+	stored, err := api.Get(linodego.InstanceConfig{ID: config.ID})
+	require.NoError(t, err)
+	require.Equal(t, "config", stored.Label)
+	require.Equal(t, first.ID, api.configInstances[config.ID])
+	require.NotEqual(t, second.ID, api.configInstances[config.ID])
+	require.NoError(t, api.Remove(linodego.InstanceConfig{ID: config.ID}))
+	_, err = api.Get(linodego.InstanceConfig{ID: config.ID})
+	require.ErrorIs(t, err, errNotFound)
+	require.NotContains(t, api.configs, config.ID)
 }
 
 func TestConcurrentInstanceConfigMutation(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	require.NoError(t, api.Inject(Instance{
-		Instance: linodego.Instance{ID: 1},
-		Configs:  make(map[int]linodego.InstanceConfig),
-	}))
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
 	const count = 20
-	results := make(chan error, count)
-	for id := range count {
+	results := make(chan *linodego.InstanceConfig, count)
+	for range count {
 		go func() {
-			_, err := api.Mutate(1, func(instance *Instance) {
-				instance.Configs[id] = linodego.InstanceConfig{ID: id}
-			})
-			results <- err
+			config, err := api.Inject(linodego.InstanceConfig{}, WithInstance(instance.ID))
+			if err != nil {
+				results <- nil
+				return
+			}
+			results <- config
 		}()
 	}
+	ids := map[int]bool{}
 	for range count {
-		require.NoError(t, <-results)
-	}
-	for id := range count {
-		require.True(t, api.HasInstanceConfig(1, id))
-		require.Equal(t, id, api.instances[1].Configs[id].ID)
+		config := <-results
+		require.NotNil(t, config)
+		require.False(t, ids[config.ID])
+		ids[config.ID] = true
+		stored, err := api.Get(linodego.InstanceConfig{ID: config.ID})
+		require.NoError(t, err)
+		require.Equal(t, config.ID, stored.ID)
+		api.RLock()
+		parent := api.configInstances[config.ID]
+		api.RUnlock()
+		require.Equal(t, instance.ID, parent)
 	}
 }
 
@@ -304,7 +316,7 @@ func TestMutateMissingAndNilCallback(t *testing.T) {
 
 	api := NewAPI()
 	called := false
-	instance, instanceErr := api.Mutate(42, func(*Instance) { called = true })
+	instance, instanceErr := api.Mutate(42, func(*linodego.Instance) { called = true })
 	volume, volumeErr := api.Mutate(42, func(*linodego.Volume) { called = true })
 	require.Nil(t, instance)
 	require.Nil(t, volume)
@@ -375,11 +387,11 @@ func TestConcurrentMutateVolume(t *testing.T) {
 func TestResourceReadOwnership(t *testing.T) {
 	t.Parallel()
 
-	t.Run("instance can mutate", func(t *testing.T) {
+	t.Run("instance cannot mutate", func(t *testing.T) {
 		t.Parallel()
 
 		api := NewAPI()
-		api.instances[42] = Instance{Instance: testInstance()}
+		api.instances[42] = testInstance()
 		mutate := func(instance *linodego.Instance) {
 			*instance.Created = time.Time{}
 			*instance.Updated = time.Time{}
@@ -396,13 +408,13 @@ func TestResourceReadOwnership(t *testing.T) {
 		instance, err := api.GetInstance(t.Context(), 42)
 		require.NoError(t, err)
 		mutate(instance)
-		require.NotEqual(t, testInstance(), api.instances[42].Instance)
+		require.Equal(t, testInstance(), api.instances[42])
 
 		instances, err := api.ListInstances(t.Context(), nil)
 		require.NoError(t, err)
 		require.Len(t, instances, 1)
 		mutate(&instances[0])
-		require.NotEqual(t, testInstance(), api.instances[42].Instance)
+		require.Equal(t, testInstance(), api.instances[42])
 	})
 
 	t.Run("disk", func(t *testing.T) {
@@ -410,19 +422,16 @@ func TestResourceReadOwnership(t *testing.T) {
 
 		api := NewAPI()
 		now := time.Unix(100, 0)
-		api.instances[3] = Instance{
-			Instance: linodego.Instance{ID: 3},
-			Disks: map[int]linodego.InstanceDisk{42: {
-				ID: 42, Created: &now, Updated: &now,
-			}},
-		}
+		api.instances[3] = linodego.Instance{ID: 3}
+		api.disks[42] = linodego.InstanceDisk{ID: 42, Created: &now, Updated: &now}
+		api.diskInstances[42] = 3
 		disks, err := api.ListInstanceDisks(t.Context(), 3, nil)
 		require.NoError(t, err)
 		require.Len(t, disks, 1)
 		*disks[0].Created = time.Time{}
 		*disks[0].Updated = time.Time{}
-		require.NotEqual(t, time.Unix(100, 0), *api.instances[3].Disks[42].Created)
-		require.NotEqual(t, time.Unix(100, 0), *api.instances[3].Disks[42].Updated)
+		require.Equal(t, time.Unix(100, 0), *api.disks[42].Created)
+		require.Equal(t, time.Unix(100, 0), *api.disks[42].Updated)
 	})
 
 	t.Run("region", func(t *testing.T) {
@@ -440,7 +449,7 @@ func TestResourceReadOwnership(t *testing.T) {
 		region.Monitors.Alerts[0] = "changed"
 		region.Monitors.Metrics[0] = "changed"
 		region.PlacementGroupLimits.MaximumPGsPerCustomer++
-		require.NotEqual(t, linodego.Region{
+		require.Equal(t, linodego.Region{
 			Capabilities:         []string{"capability"},
 			Monitors:             linodego.RegionMonitors{Alerts: []string{"alert"}, Metrics: []string{"metric"}},
 			PlacementGroupLimits: &linodego.RegionPlacementGroupLimits{MaximumPGsPerCustomer: 1},
@@ -578,8 +587,9 @@ func TestVolumeIDAllocation(t *testing.T) {
 }
 
 func TestConcurrentVolumeCreates(t *testing.T) {
-	const count = 100
 	t.Parallel()
+
+	const count = 100
 	api := NewAPI()
 	type result struct {
 		volume *linodego.Volume
@@ -690,6 +700,7 @@ func TestConcurrentVolumeUpdateAndDelete(t *testing.T) {
 
 func TestMissingVolumeMutations(t *testing.T) {
 	t.Parallel()
+
 	api := NewAPI()
 	_, updateErr := api.UpdateVolume(t.Context(), 42, linodego.VolumeUpdateOptions{Label: "updated"})
 	_, attachErr := api.AttachVolume(t.Context(), 42, &linodego.VolumeAttachOptions{LinodeID: 1})
@@ -703,5 +714,177 @@ func TestMissingVolumeMutations(t *testing.T) {
 		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, http.StatusNotFound, apiErr.Code)
+	}
+}
+
+func TestChildAllocationAndCleanup(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	first, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	second, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	initialDisk, err := api.Inject(linodego.InstanceDisk{Label: "first"}, WithInstance(first.ID))
+	require.NoError(t, err)
+	initialConfig, err := api.Inject(linodego.InstanceConfig{Label: "first"}, WithInstance(first.ID))
+	require.NoError(t, err)
+	firstDisk, firstConfig := initialDisk.ID, initialConfig.ID
+	disk, err := api.Inject(linodego.InstanceDisk{Label: "second"}, WithInstance(second.ID))
+	require.NoError(t, err)
+	config, err := api.Inject(linodego.InstanceConfig{Label: "second"}, WithInstance(second.ID))
+	require.NoError(t, err)
+	require.NotEqual(t, firstDisk, disk.ID)
+	require.NotEqual(t, firstConfig, config.ID)
+	_, err = api.Mutate(firstConfig, func(c *linodego.InstanceConfig) { c.ID = config.ID })
+	require.Error(t, err)
+	require.Equal(t, "first", api.configs[firstConfig].Label)
+	updated, err := api.Mutate(firstConfig, func(c *linodego.InstanceConfig) { c.Label = "updated" })
+	require.NoError(t, err)
+	require.Equal(t, "updated", updated.Label)
+	_, err = api.Mutate(firstDisk, func(inst *linodego.InstanceDisk) { inst.ID = disk.ID })
+	require.Error(t, err)
+	require.Equal(t, "first", api.disks[firstDisk].Label)
+	require.NoError(t, api.Remove(*first))
+	require.NotContains(t, api.disks, firstDisk)
+	require.NotContains(t, api.configs, firstConfig)
+	require.NotContains(t, api.diskInstances, firstDisk)
+	require.NotContains(t, api.configInstances, firstConfig)
+	require.Contains(t, api.disks, disk.ID)
+	require.Contains(t, api.configs, config.ID)
+	require.NoError(t, api.Remove(linodego.InstanceDisk{ID: disk.ID}))
+	require.NotContains(t, api.disks, disk.ID)
+	require.NotContains(t, api.diskInstances, disk.ID)
+	disks, err := api.ListInstanceDisks(t.Context(), second.ID, nil)
+	require.NoError(t, err)
+	require.Empty(t, disks)
+}
+
+func TestExplicitIDsRejected(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	_, err := api.Inject(linodego.Instance{ID: 1})
+	require.Error(t, err)
+	_, err = api.Inject(linodego.Volume{ID: 1})
+	require.Error(t, err)
+	_, err = api.Inject(linodego.Region{ID: "us-east"})
+	require.Error(t, err)
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	_, err = api.Inject(linodego.InstanceDisk{ID: 1}, WithInstance(instance.ID))
+	require.Error(t, err)
+	_, err = api.Inject(linodego.InstanceConfig{ID: 1}, WithInstance(instance.ID))
+	require.Error(t, err)
+	_, err = api.Mutate(instance.ID, func(i *linodego.Instance) { i.ID++ })
+	require.Error(t, err)
+	_, err = api.GetInstance(t.Context(), instance.ID)
+	require.NoError(t, err)
+}
+
+func TestAllocationSkipsExistingChildIDs(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	api.instances[1] = linodego.Instance{ID: 1}
+	api.disks[1] = linodego.InstanceDisk{ID: 1, Label: "existing"}
+	api.configs[1] = linodego.InstanceConfig{ID: 1, Label: "existing"}
+	api.diskInstances[1] = 1
+	api.configInstances[1] = 1
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	require.NotEqual(t, 1, instance.ID)
+	disk, err := api.Inject(linodego.InstanceDisk{}, WithInstance(instance.ID))
+	require.NoError(t, err)
+	require.NotEqual(t, 1, disk.ID)
+	config, err := api.Inject(linodego.InstanceConfig{}, WithInstance(instance.ID))
+	require.NoError(t, err)
+	require.NotEqual(t, 1, config.ID)
+	require.Equal(t, "existing", api.disks[1].Label)
+	require.Equal(t, "existing", api.configs[1].Label)
+}
+
+func TestConcurrentChildAllocationAcrossInstances(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	first, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	second, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	type result struct {
+		parent, disk, config int
+		err                  error
+	}
+	const count = 60
+	results := make(chan result, count)
+	for i := range count {
+		go func() {
+			parent := first.ID
+			if i%2 != 0 {
+				parent = second.ID
+			}
+			disk, err := api.Inject(linodego.InstanceDisk{}, WithInstance(parent))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			config, err := api.Inject(linodego.InstanceConfig{}, WithInstance(parent))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			results <- result{parent: parent, disk: disk.ID, config: config.ID}
+		}()
+	}
+	disks, configs := map[int]bool{}, map[int]bool{}
+	for range count {
+		r := <-results
+		require.NoError(t, r.err)
+		require.False(t, disks[r.disk])
+		disks[r.disk] = true
+		require.False(t, configs[r.config])
+		configs[r.config] = true
+		stored, err := api.Get(linodego.InstanceConfig{ID: r.config})
+		require.NoError(t, err)
+		require.Equal(t, r.config, stored.ID)
+		api.RLock()
+		parent := api.configInstances[r.config]
+		api.RUnlock()
+		require.Equal(t, r.parent, parent)
+	}
+}
+
+func TestConcurrentInjectedAndCreatedVolumes(t *testing.T) {
+	t.Parallel()
+
+	api := NewAPI()
+	const count = 60
+	type result struct {
+		volume *linodego.Volume
+		err    error
+	}
+	results := make(chan result, count)
+	for i := range count {
+		go func() {
+			var volume *linodego.Volume
+			var err error
+			if i%2 == 0 {
+				volume, err = api.Inject(linodego.Volume{Label: fmt.Sprint(i)})
+			} else {
+				volume, err = api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{Label: fmt.Sprint(i)})
+			}
+			results <- result{volume, err}
+		}()
+	}
+	ids := map[int]bool{}
+	for range count {
+		r := <-results
+		require.NoError(t, r.err)
+		require.False(t, ids[r.volume.ID])
+		ids[r.volume.ID] = true
+		stored, err := api.GetVolume(t.Context(), r.volume.ID)
+		require.NoError(t, err)
+		require.Equal(t, r.volume.Label, stored.Label)
 	}
 }
