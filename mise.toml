@@ -1,0 +1,22 @@
+[settings]
+minimum_release_age = "7d"  # only install versions released more than 7 days ago - https://mise.en.dev/security.html#minimum-release-age
+
+[env]
+GOTOOLCHAIN = "auto"
+
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.8.0"
+
+[tasks.lint]
+description = "[check] Run golangci-lint."
+run = "make lint"
+
+[tasks.nilcheck]
+description = "[verify] Run nilaway; builds bin/golangci-lint-custom if absent."
+run = "make nilcheck"
+
+[tasks.vulncheck]
+description = "[verify] Run govulncheck (requires network)."
+run = "make vulncheck"
