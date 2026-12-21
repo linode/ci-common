@@ -1,6 +1,12 @@
 name: Go Analyze
 
 on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - "*"
   workflow_call:
 
 permissions:
@@ -47,9 +53,6 @@ jobs:
 
       - name: lint
         run: mise run lint
-
-      - name: Chainsaw lint
-        run: mise run chainsaw-lint
 
       - name: nilcheck
         run: mise run nilcheck
