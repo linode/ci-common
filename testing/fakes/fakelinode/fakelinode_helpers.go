@@ -21,47 +21,16 @@ func (f *API) Get[T InjectableResource](resource T) (*T, error) {
 	f.RLock()
 	defer f.RUnlock()
 	var result any
+	var err error
 	switch value := any(resource).(type) {
 	case linodego.Instance:
-		if value.ID <= 0 {
-			return nil, fmt.Errorf("instance ID must be positive")
-		}
-		stored, ok := f.instances[value.ID]
-		if !ok {
-			return nil, errNotFound
-		}
-		stored = cloneInstance(stored)
-		result = &stored
+		result, err = getIntegerResource(f.instances, value.ID, "instance", cloneInstance)
 	case linodego.InstanceDisk:
-		if value.ID <= 0 {
-			return nil, fmt.Errorf("disk ID must be positive")
-		}
-		stored, ok := f.disks[value.ID]
-		if !ok {
-			return nil, errNotFound
-		}
-		stored = cloneDisk(stored)
-		result = &stored
+		result, err = getIntegerResource(f.disks, value.ID, "disk", cloneDisk)
 	case linodego.InstanceConfig:
-		if value.ID <= 0 {
-			return nil, fmt.Errorf("config ID must be positive")
-		}
-		stored, ok := f.configs[value.ID]
-		if !ok {
-			return nil, errNotFound
-		}
-		stored = cloneConfig(stored)
-		result = &stored
+		result, err = getIntegerResource(f.configs, value.ID, "config", cloneConfig)
 	case linodego.Volume:
-		if value.ID <= 0 {
-			return nil, fmt.Errorf("volume ID must be positive")
-		}
-		stored, ok := f.volumes[value.ID]
-		if !ok {
-			return nil, errNotFound
-		}
-		stored = cloneVolume(stored)
-		result = &stored
+		result, err = getIntegerResource(f.volumes, value.ID, "volume", cloneVolume)
 	case linodego.Region:
 		if value.ID == "" {
 			return nil, fmt.Errorf("region ID must not be empty")
@@ -73,7 +42,30 @@ func (f *API) Get[T InjectableResource](resource T) (*T, error) {
 		stored = cloneRegion(stored)
 		result = &stored
 	}
-	return result.(*T), nil
+	if err != nil {
+		return nil, err
+	}
+	return castResource[T](result)
+}
+
+func getIntegerResource[T any](resources map[int]T, id int, name string, clone func(T) T) (*T, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("%s ID must be positive", name)
+	}
+	value, ok := resources[id]
+	if !ok {
+		return nil, errNotFound
+	}
+	value = clone(value)
+	return &value, nil
+}
+
+func castResource[T any](result any) (*T, error) {
+	value, ok := result.(*T)
+	if !ok {
+		return nil, fmt.Errorf("unexpected resource type %T", result)
+	}
+	return value, nil
 }
 
 // Mutate updates an existing resource using an isolated working copy. Callbacks
@@ -145,7 +137,7 @@ func (f *API) Mutate[T MutableResource](id int, mut func(*T)) (*T, error) {
 		f.volumes[id] = cloneVolume(volume)
 		result = &volume
 	}
-	return result.(*T), nil
+	return castResource[T](result)
 }
 
 func nextID[V any](next *int, resources map[int]V) int {
@@ -182,24 +174,9 @@ func WithInstance(id int) InjectOption {
 // Inject creates a resource with a fake-allocated ID and returns it. Explicit
 // resource IDs are rejected. Disks and configs require exactly one WithInstance.
 func (f *API) Inject[T InjectableResource](resource T, options ...InjectOption) (*T, error) {
-	var opts injectOptions
-	for _, option := range options {
-		if option == nil {
-			return nil, fmt.Errorf("inject option must not be nil")
-		}
-		if err := option(&opts); err != nil {
-			return nil, err
-		}
-	}
-	switch any(resource).(type) {
-	case linodego.InstanceDisk, linodego.InstanceConfig:
-		if !opts.hasInstance {
-			return nil, fmt.Errorf("instance option is required")
-		}
-	default:
-		if opts.hasInstance {
-			return nil, fmt.Errorf("instance option is not supported for %T", resource)
-		}
+	opts, err := parseInjectOptions(resource, options)
+	if err != nil {
+		return nil, err
 	}
 
 	f.Lock()
@@ -246,20 +223,50 @@ func (f *API) Inject[T InjectableResource](resource T, options ...InjectOption) 
 		f.volumes[value.ID] = cloneVolume(value)
 		result = &value
 	case linodego.Region:
-		if value.ID != "" {
-			return nil, fmt.Errorf("region ID must be empty")
+		result, err = injectRegionLocked(f, value)
+		if err != nil {
+			return nil, err
 		}
-		for {
-			f.nextRegionID++
-			value.ID = fmt.Sprintf("region-%d", f.nextRegionID)
-			if _, exists := f.regions[value.ID]; !exists {
-				break
-			}
-		}
-		f.regions[value.ID] = cloneRegion(value)
-		result = &value
 	}
-	return result.(*T), nil
+	return castResource[T](result)
+}
+
+func injectRegionLocked(api *API, region linodego.Region) (*linodego.Region, error) {
+	if region.ID != "" {
+		return nil, fmt.Errorf("region ID must be empty")
+	}
+	for {
+		api.nextRegionID++
+		region.ID = fmt.Sprintf("region-%d", api.nextRegionID)
+		if _, exists := api.regions[region.ID]; !exists {
+			break
+		}
+	}
+	api.regions[region.ID] = cloneRegion(region)
+	return &region, nil
+}
+
+func parseInjectOptions(resource any, options []InjectOption) (injectOptions, error) {
+	var opts injectOptions
+	for _, option := range options {
+		if option == nil {
+			return opts, fmt.Errorf("inject option must not be nil")
+		}
+		if err := option(&opts); err != nil {
+			return opts, err
+		}
+	}
+	switch resource.(type) {
+	case linodego.InstanceDisk, linodego.InstanceConfig:
+		if !opts.hasInstance {
+			return opts, fmt.Errorf("instance option is required")
+		}
+	default:
+		if opts.hasInstance {
+			return opts, fmt.Errorf("instance option is not supported for %T", resource)
+		}
+	}
+	return opts, nil
 }
 
 // Remove removes an existing resource. Fault rules are unchanged.

@@ -34,7 +34,6 @@ func TestInjectAndRemoveResources(t *testing.T) {
 		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, http.StatusNotFound, apiErr.Code)
-
 	})
 
 	t.Run("volume", func(t *testing.T) {
@@ -48,7 +47,6 @@ func TestInjectAndRemoveResources(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{"original"}, stored.Tags)
 		require.NoError(t, api.Remove(*volume))
-
 	})
 
 	t.Run("region", func(t *testing.T) {
@@ -263,7 +261,9 @@ func TestInjectInstanceOptions(t *testing.T) {
 			return err
 		}, true},
 		{"duplicate option", func(api *fakelinode.API, id int) error {
-			_, err := api.Inject(linodego.InstanceConfig{}, fakelinode.WithInstance(id), fakelinode.WithInstance(id))
+			first := fakelinode.WithInstance(id)
+			second := fakelinode.WithInstance(id)
+			_, err := api.Inject(linodego.InstanceConfig{}, first, second)
 			return err
 		}, false},
 		{"unsupported instance", func(api *fakelinode.API, id int) error {

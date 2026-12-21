@@ -629,7 +629,7 @@ func TestConcurrentVolumeUpdates(t *testing.T) {
 	api := NewAPI()
 	instance, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	for i := range 100 {
+	for index := range 100 {
 		volume, err := api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{})
 		require.NoError(t, err)
 		start := make(chan struct{})
@@ -641,7 +641,7 @@ func TestConcurrentVolumeUpdates(t *testing.T) {
 		}()
 		go func() {
 			<-start
-			results <- api.ResizeVolume(t.Context(), volume.ID, linodego.VolumeResizeOptions{Size: i + 10})
+			results <- api.ResizeVolume(t.Context(), volume.ID, linodego.VolumeResizeOptions{Size: index + 10})
 		}()
 		go func() {
 			<-start
@@ -656,7 +656,7 @@ func TestConcurrentVolumeUpdates(t *testing.T) {
 		got, err := api.GetVolume(t.Context(), volume.ID)
 		require.NoError(t, err)
 		require.Equal(t, "updated", got.Label)
-		require.Equal(t, i+10, got.Size)
+		require.Equal(t, index+10, got.Size)
 		require.NotNil(t, got.LinodeID)
 		require.Equal(t, instance.ID, *got.LinodeID)
 	}
@@ -837,10 +837,10 @@ func TestConcurrentChildAllocationAcrossInstances(t *testing.T) {
 	}
 	const count = 60
 	results := make(chan result, count)
-	for i := range count {
+	for index := range count {
 		go func() {
 			parent := first.ID
-			if i%2 != 0 {
+			if index%2 != 0 {
 				parent = second.ID
 			}
 			disk, err := api.Inject(linodego.InstanceDisk{}, WithInstance(parent))
@@ -858,19 +858,19 @@ func TestConcurrentChildAllocationAcrossInstances(t *testing.T) {
 	}
 	disks, configs := map[int]bool{}, map[int]bool{}
 	for range count {
-		r := <-results
-		require.NoError(t, r.err)
-		require.False(t, disks[r.disk])
-		disks[r.disk] = true
-		require.False(t, configs[r.config])
-		configs[r.config] = true
-		stored, err := api.Get(linodego.InstanceConfig{ID: r.config})
+		item := <-results
+		require.NoError(t, item.err)
+		require.False(t, disks[item.disk])
+		disks[item.disk] = true
+		require.False(t, configs[item.config])
+		configs[item.config] = true
+		stored, err := api.Get(linodego.InstanceConfig{ID: item.config})
 		require.NoError(t, err)
-		require.Equal(t, r.config, stored.ID)
+		require.Equal(t, item.config, stored.ID)
 		api.RLock()
-		parent := api.configInstances[r.config]
+		parent := api.configInstances[item.config]
 		api.RUnlock()
-		require.Equal(t, r.parent, parent)
+		require.Equal(t, item.parent, parent)
 	}
 }
 
@@ -884,26 +884,26 @@ func TestConcurrentInjectedAndCreatedVolumes(t *testing.T) {
 		err    error
 	}
 	results := make(chan result, count)
-	for i := range count {
+	for index := range count {
 		go func() {
 			var volume *linodego.Volume
 			var err error
-			if i%2 == 0 {
-				volume, err = api.Inject(linodego.Volume{Label: fmt.Sprint(i)})
+			if index%2 == 0 {
+				volume, err = api.Inject(linodego.Volume{Label: fmt.Sprint(index)})
 			} else {
-				volume, err = api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{Label: fmt.Sprint(i)})
+				volume, err = api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{Label: fmt.Sprint(index)})
 			}
 			results <- result{volume, err}
 		}()
 	}
 	ids := map[int]bool{}
 	for range count {
-		r := <-results
-		require.NoError(t, r.err)
-		require.False(t, ids[r.volume.ID])
-		ids[r.volume.ID] = true
-		stored, err := api.GetVolume(t.Context(), r.volume.ID)
+		item := <-results
+		require.NoError(t, item.err)
+		require.False(t, ids[item.volume.ID])
+		ids[item.volume.ID] = true
+		stored, err := api.GetVolume(t.Context(), item.volume.ID)
 		require.NoError(t, err)
-		require.Equal(t, r.volume.Label, stored.Label)
+		require.Equal(t, item.volume.Label, stored.Label)
 	}
 }

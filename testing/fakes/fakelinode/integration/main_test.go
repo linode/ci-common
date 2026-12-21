@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linode/ci-common/testing/fakes/fakelinode"
 	"github.com/linode/linodego/v3"
 	"github.com/stretchr/testify/require"
+
+	"github.com/linode/ci-common/testing/fakes/fakelinode"
 )
 
 func TestClientVolumeLifecycle(t *testing.T) {
@@ -82,7 +83,7 @@ func TestClientVolumeAttachment(t *testing.T) {
 	client.SetBaseURL(server.URL).SetPollDelay(time.Millisecond).SetRetryCount(0)
 
 	instance, err := client.CreateInstance(t.Context(), linodego.InstanceCreateOptions{
-		Label: "instance", Type: "g6-nanode-1", Booted: linodego.Pointer(false),
+		Label: "instance", Type: "g6-nanode-1", Booted: new(false),
 	})
 	require.NoError(t, err)
 	require.NotZero(t, instance.ID)
@@ -358,7 +359,7 @@ func TestInvalidRequests(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			request := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+			request := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, bytes.NewBufferString(tc.body))
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			require.Equal(t, tc.status, response.Code)
@@ -370,7 +371,7 @@ func TestInvalidRequests(t *testing.T) {
 		})
 	}
 
-	request := httptest.NewRequest(http.MethodGet, "/v4/volumes", nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v4/volumes", http.NoBody)
 	request.Header.Set("X-Filter", `{"label":"volume"}`)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -391,7 +392,7 @@ func TestAttachmentChecksConfigExistence(t *testing.T) {
 	require.NoError(t, err)
 	body := fmt.Sprintf(`{"linode_id":%d,"config_id":%d}`, target.ID, config.ID)
 	rec := httptest.NewRecorder()
-	newHandler(api, "").ServeHTTP(rec, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v4/volumes/%d/attach", volume.ID), bytes.NewBufferString(body)))
+	newHandler(api, "").ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/v4/volumes/%d/attach", volume.ID), bytes.NewBufferString(body)))
 	require.Equal(t, http.StatusOK, rec.Code)
 	stored, err := api.Get(linodego.Volume{ID: volume.ID})
 	require.NoError(t, err)

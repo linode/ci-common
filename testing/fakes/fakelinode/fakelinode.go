@@ -23,6 +23,8 @@ var errNotFound = &linodego.Error{
 }
 
 // API is an in-memory implementation of the Linode API for tests.
+//
+//nolint:gocritic // The embedded mutex is part of the existing public API.
 type API struct {
 	// share a single lock for access to all maps
 	sync.RWMutex
@@ -125,13 +127,14 @@ func (f *API) ListInstanceDisks(ctx context.Context, id int, opts *linodego.List
 }
 
 func paginate[T any](resources []T, opts *linodego.ListOptions, compare func(T, T) int) ([]T, error) {
+	const maxPageSize = 500
 	pageSize := 100
 	page := 0
 	if opts != nil {
 		if opts.Filter != "" {
 			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "filtering is not implemented"}
 		}
-		if opts.PageSize > 500 {
+		if opts.PageSize > maxPageSize {
 			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "page size must not exceed 500"}
 		}
 		if opts.PageSize > 0 {
@@ -233,7 +236,7 @@ func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions)
 }
 
 // createVolumeLocked creates and inserts a volume with f locked.
-func createVolumeLocked(f *API, opts linodego.VolumeCreateOptions) *linodego.Volume {
+func createVolumeLocked(api *API, opts linodego.VolumeCreateOptions) *linodego.Volume {
 	// TODO: not all create options are handled; missing ConfigID and PersistAcrossBoots
 	volume := linodego.Volume{
 		Label:      opts.Label,
@@ -250,13 +253,13 @@ func createVolumeLocked(f *API, opts linodego.VolumeCreateOptions) *linodego.Vol
 	now := time.Now()
 	volume.Created = &now
 	for {
-		f.nextVolumeID++
-		if _, exists := f.volumes[f.nextVolumeID]; !exists {
+		api.nextVolumeID++
+		if _, exists := api.volumes[api.nextVolumeID]; !exists {
 			break
 		}
 	}
-	volume.ID = f.nextVolumeID
-	f.volumes[volume.ID] = cloneVolume(volume)
+	volume.ID = api.nextVolumeID
+	api.volumes[volume.ID] = cloneVolume(volume)
 	return &volume
 }
 

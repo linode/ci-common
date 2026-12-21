@@ -56,20 +56,9 @@ type FaultRule struct {
 // Post-commit faults apply only after successful mutations. Internal helper
 // calls do not consume rules for other public methods.
 func (f *API) InjectFault(rule FaultRule) error {
-	var hasID, hasRegionID, mutating bool
-	switch rule.Operation {
-	case ListInstances, ListVolumes, NewEventPoller:
-	case GetRegion:
-		hasRegionID = true
-	case ListInstanceVolumes, ListInstanceDisks, GetInstance, GetVolume,
-		WaitForVolumeLinodeID, WaitForVolumeStatus:
-		hasID = true
-	case CreateVolume:
-		mutating = true
-	case CloneVolume, UpdateVolume, AttachVolume, DetachVolume, DeleteVolume, ResizeVolume:
-		hasID, mutating = true, true
-	default:
-		return fmt.Errorf("unknown Linode API operation %q", rule.Operation)
+	hasID, hasRegionID, mutating, err := faultOperationCapabilities(rule.Operation)
+	if err != nil {
+		return err
 	}
 	if rule.ResourceID != nil && !hasID || rule.RegionID != nil && !hasRegionID {
 		return fmt.Errorf("invalid resource selector for operation %q", rule.Operation)
@@ -95,6 +84,24 @@ func (f *API) InjectFault(rule FaultRule) error {
 	return nil
 }
 
+func faultOperationCapabilities(operation Operation) (hasID, hasRegionID, mutating bool, err error) {
+	switch operation {
+	case ListInstances, ListVolumes, NewEventPoller:
+	case GetRegion:
+		hasRegionID = true
+	case ListInstanceVolumes, ListInstanceDisks, GetInstance, GetVolume,
+		WaitForVolumeLinodeID, WaitForVolumeStatus:
+		hasID = true
+	case CreateVolume:
+		mutating = true
+	case CloneVolume, UpdateVolume, AttachVolume, DetachVolume, DeleteVolume, ResizeVolume:
+		hasID, mutating = true, true
+	default:
+		return false, false, false, fmt.Errorf("unknown Linode API operation %q", operation)
+	}
+	return hasID, hasRegionID, mutating, nil
+}
+
 // ClearFaults removes queued rules; it does not cancel already selected faults.
 func (f *API) ClearFaults() {
 	f.faultMu.Lock()
@@ -105,16 +112,16 @@ func (f *API) ClearFaults() {
 func (f *API) takeFault(operation Operation, id *int, region *string) (FaultRule, bool) {
 	f.faultMu.Lock()
 	defer f.faultMu.Unlock()
-	for i, rule := range f.faults {
+	for index, rule := range f.faults {
 		if rule.Operation != operation ||
 			(rule.ResourceID != nil && (id == nil || *rule.ResourceID != *id)) ||
 			(rule.RegionID != nil && (region == nil || *rule.RegionID != *region)) {
 			continue
 		}
 		if rule.Times > 0 {
-			f.faults[i].Times--
-			if f.faults[i].Times == 0 {
-				f.faults = append(f.faults[:i], f.faults[i+1:]...)
+			f.faults[index].Times--
+			if f.faults[index].Times == 0 {
+				f.faults = append(f.faults[:index], f.faults[index+1:]...)
 			}
 		}
 		return rule, true

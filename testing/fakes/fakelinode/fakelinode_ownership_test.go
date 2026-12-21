@@ -82,7 +82,6 @@ func TestChildAndRegionIsolation(t *testing.T) {
 		disks, err = api.ListInstanceDisks(t.Context(), instance.ID, nil)
 		require.NoError(t, err)
 		require.Equal(t, time.Unix(100, 0), *disks[0].Updated)
-
 	})
 
 	t.Run("config", func(t *testing.T) {
@@ -109,18 +108,18 @@ func TestChildAndRegionIsolation(t *testing.T) {
 		*config.Interfaces[0].IPv4.NAT1To1 = "changed"
 		config.Interfaces[0].IPv6.SLAAC[0].Address = "changed"
 		*config.Interfaces[0].IPv6.IsPublic = false
-		snapshot, err := api.Mutate(config.ID, func(c *linodego.InstanceConfig) {
-			require.Equal(t, 1, c.Devices.SDA.DiskID)
-			require.Equal(t, 7, *c.InitRD)
-			require.True(t, c.Helpers.Distro)
-			require.Equal(t, 3, *c.Interfaces[0].VPCID)
-			require.Equal(t, 4, *c.Interfaces[0].SubnetID)
-			require.True(t, *c.Interfaces[0].IPv6.IsPublic)
-			require.Equal(t, "192.0.2.1", *c.Interfaces[0].IPv4.NAT1To1)
-			require.Equal(t, "a", c.Interfaces[0].IPv6.SLAAC[0].Address)
-			c.Devices.SDBL.DiskID = 5
-			c.Interfaces[0].IPv6.Ranges[0].Range = "updated"
-			*c.Created = time.Time{}
+		snapshot, err := api.Mutate(config.ID, func(mutatedConfig *linodego.InstanceConfig) {
+			require.Equal(t, 1, mutatedConfig.Devices.SDA.DiskID)
+			require.Equal(t, 7, *mutatedConfig.InitRD)
+			require.True(t, mutatedConfig.Helpers.Distro)
+			require.Equal(t, 3, *mutatedConfig.Interfaces[0].VPCID)
+			require.Equal(t, 4, *mutatedConfig.Interfaces[0].SubnetID)
+			require.True(t, *mutatedConfig.Interfaces[0].IPv6.IsPublic)
+			require.Equal(t, "192.0.2.1", *mutatedConfig.Interfaces[0].IPv4.NAT1To1)
+			require.Equal(t, "a", mutatedConfig.Interfaces[0].IPv6.SLAAC[0].Address)
+			mutatedConfig.Devices.SDBL.DiskID = 5
+			mutatedConfig.Interfaces[0].IPv6.Ranges[0].Range = "updated"
+			*mutatedConfig.Created = time.Time{}
 		})
 		require.NoError(t, err)
 		require.Equal(t, time.Unix(100, 0), *snapshot.Created)
@@ -136,7 +135,6 @@ func TestChildAndRegionIsolation(t *testing.T) {
 			require.Equal(t, time.Unix(100, 0), *c.Created)
 		})
 		require.NoError(t, err)
-
 	})
 
 	t.Run("region", func(t *testing.T) {
@@ -206,5 +204,4 @@ func TestTimestampsFollowLockAcquisition(t *testing.T) {
 	volume, err = api.Mutate(volume.ID, func(v *linodego.Volume) { v.Created = nil })
 	require.NoError(t, err)
 	require.Equal(t, original, *volume.Created)
-
 }
