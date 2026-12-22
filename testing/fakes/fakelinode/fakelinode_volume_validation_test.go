@@ -106,27 +106,58 @@ func TestAttachVolumeValidation(t *testing.T) {
 	}
 }
 
-func TestDeleteVolumeRequiresDetach(t *testing.T) {
+func TestDeleteAttachedVolume(t *testing.T) {
 	t.Parallel()
 
+	for _, tc := range []struct {
+		name      string
+		status    linodego.InstanceStatus
+		wantError bool
+	}{
+		{"running", linodego.InstanceRunning, false},
+		{"migrating", linodego.InstanceMigrating, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := NewAPI()
+			instance, err := api.Inject(linodego.Instance{Status: tc.status})
+			require.NoError(t, err)
+			volume, err := api.Inject(linodego.Volume{Label: "attached", LinodeID: &instance.ID})
+			require.NoError(t, err)
+			config, err := api.Inject(linodego.InstanceConfig{Devices: &linodego.InstanceConfigDeviceMap{
+				SDA: &linodego.InstanceConfigDevice{VolumeID: volume.ID},
+			}}, WithInstance(instance.ID))
+			require.NoError(t, err)
+
+			err = api.DeleteVolume(t.Context(), volume.ID)
+			storedConfig, getErr := api.Get(linodego.InstanceConfig{ID: config.ID})
+			require.NoError(t, getErr)
+			if tc.wantError {
+				var apiErr *linodego.Error
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.Code)
+				require.Equal(t, volume.ID, storedConfig.Devices.SDA.VolumeID)
+				_, err = api.GetVolume(t.Context(), volume.ID)
+				require.NoError(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Nil(t, storedConfig.Devices.SDA)
+			_, err = api.GetVolume(t.Context(), volume.ID)
+			require.ErrorIs(t, err, errNotFound)
+		})
+	}
+}
+
+func TestDetachVolumeIsIdempotent(t *testing.T) {
+	t.Parallel()
 	api := NewAPI()
 	instance, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	volume, err := api.Inject(linodego.Volume{
-		Label:    "attached",
-		LinodeID: &instance.ID,
-		Tags:     []string{"tag"},
-	})
+	volume, err := api.Inject(linodego.Volume{Label: "attached", LinodeID: &instance.ID})
 	require.NoError(t, err)
-	err = api.DeleteVolume(t.Context(), volume.ID)
-	var apiErr *linodego.Error
-	require.ErrorAs(t, err, &apiErr)
-	require.Equal(t, http.StatusBadRequest, apiErr.Code)
-	stored, err := api.GetVolume(t.Context(), volume.ID)
-	require.NoError(t, err)
-	require.Equal(t, *volume, *stored)
 	require.NoError(t, api.DetachVolume(t.Context(), volume.ID))
-	stored, err = api.GetVolume(t.Context(), volume.ID)
+	stored, err := api.GetVolume(t.Context(), volume.ID)
 	require.NoError(t, err)
 	require.Nil(t, stored.LinodeID)
 	require.Equal(t, volume.Label, stored.Label)
@@ -135,8 +166,6 @@ func TestDeleteVolumeRequiresDetach(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, *stored, *again)
 	require.NoError(t, api.DeleteVolume(t.Context(), volume.ID))
-	_, err = api.GetVolume(t.Context(), volume.ID)
-	require.ErrorIs(t, err, errNotFound)
 	require.ErrorIs(t, api.DetachVolume(t.Context(), volume.ID), errNotFound)
 }
 

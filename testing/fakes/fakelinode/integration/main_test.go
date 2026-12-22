@@ -50,6 +50,7 @@ func TestClientVolumeLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, volume.ID)
 	require.NotNil(t, volume.Created)
+	require.NotNil(t, volume.Updated)
 	require.Equal(t, "enabled", volume.Encryption)
 
 	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -532,4 +533,23 @@ func TestClientAdditionalVolumeEndpoints(t *testing.T) {
 	detached, err := client.GetVolume(t.Context(), volume.ID)
 	require.NoError(t, err)
 	require.Nil(t, detached.LinodeID)
+}
+
+func TestClientDeleteAttachedVolume(t *testing.T) {
+	t.Parallel()
+	api := fakelinode.NewAPI()
+	instance, err := api.Inject(linodego.Instance{})
+	require.NoError(t, err)
+	volume, err := api.Inject(linodego.Volume{LinodeID: &instance.ID})
+	require.NoError(t, err)
+	server := httptest.NewServer(newHandler(api, ""))
+	t.Cleanup(server.Close)
+	client, err := linodego.NewClient(server.Client())
+	require.NoError(t, err)
+	client.SetBaseURL(server.URL).SetRetryCount(0)
+	require.NoError(t, client.DeleteVolume(t.Context(), volume.ID))
+	_, err = client.GetVolume(t.Context(), volume.ID)
+	var apiErr *linodego.Error
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.Code)
 }

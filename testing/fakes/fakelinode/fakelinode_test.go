@@ -798,17 +798,7 @@ func TestConcurrentVolumeUpdateAndDelete(t *testing.T) {
 			}
 		}
 
-		if deleteErr != nil {
-			var apiErr *linodego.Error
-			require.ErrorAs(t, deleteErr, &apiErr)
-			require.Equal(t, http.StatusBadRequest, apiErr.Code)
-			got, err := api.GetVolume(t.Context(), volume.ID)
-			require.NoError(t, err)
-			require.NotNil(t, got.LinodeID)
-			require.Equal(t, instance.ID, *got.LinodeID)
-			require.NoError(t, api.DetachVolume(t.Context(), volume.ID))
-			require.NoError(t, api.DeleteVolume(t.Context(), volume.ID))
-		}
+		require.NoError(t, deleteErr)
 		_, err = api.GetVolume(t.Context(), volume.ID)
 		var apiErr *linodego.Error
 		require.ErrorAs(t, err, &apiErr)

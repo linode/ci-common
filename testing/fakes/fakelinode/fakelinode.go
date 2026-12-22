@@ -340,6 +340,7 @@ func createVolumeLocked(api *API, opts linodego.VolumeCreateOptions) *linodego.V
 
 	now := time.Now()
 	volume.Created = &now
+	volume.Updated = &now
 	for {
 		api.nextVolumeID++
 		if _, exists := api.volumes[api.nextVolumeID]; !exists {
@@ -566,8 +567,8 @@ func (f *API) DeleteVolume(ctx context.Context, id int) error {
 			return errNotFound
 		}
 
-		if volume.LinodeID != nil {
-			return &linodego.Error{Code: http.StatusBadRequest, Message: "volume must be detached before deletion"}
+		if volume.LinodeID != nil && f.instances[*volume.LinodeID].Status == linodego.InstanceMigrating {
+			return invalidVolume("volume is attached to a migrating instance")
 		}
 		if volume.Status == linodego.VolumeStatus("key_rotating") {
 			return invalidVolume("volume encryption key is rotating")
@@ -576,6 +577,7 @@ func (f *API) DeleteVolume(ctx context.Context, id int) error {
 			return invalidVolume("volume is locked")
 		}
 
+		detachConfigsLocked(f, id)
 		delete(f.volumes, id)
 
 		return nil
