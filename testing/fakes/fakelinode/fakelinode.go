@@ -330,6 +330,10 @@ func (f *API) AttachVolume(ctx context.Context, id int, opts *linodego.VolumeAtt
 			return nil, errNotFound
 		}
 
+		if volume.LinodeID != nil {
+			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "volume already attached"}
+		}
+
 		volume.LinodeID = &opts.LinodeID
 
 		f.volumes[id] = cloneVolume(volume)

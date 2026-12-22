@@ -12,24 +12,30 @@ func TestAttachVolumeValidation(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name          string
-		options       func(int) *linodego.VolumeAttachOptions
-		missingVolume bool
-		code          int
+		name            string
+		options         func(int) *linodego.VolumeAttachOptions
+		missingVolume   bool
+		alreadyAttached bool
+		code            int
 	}{
-		{"nil options", func(int) *linodego.VolumeAttachOptions { return nil }, false, http.StatusBadRequest},
-		{"missing instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, false, http.StatusBadRequest},
-		{"zero instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{} }, false, http.StatusBadRequest},
-		{"missing instance and volume", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, true, http.StatusBadRequest},
-		{"missing volume", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, true, http.StatusNotFound},
-		{"valid instance", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, false, http.StatusOK},
+		{"nil options", func(int) *linodego.VolumeAttachOptions { return nil }, false, false, http.StatusBadRequest},
+		{"missing instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, false, false, http.StatusBadRequest},
+		{"zero instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{} }, false, false, http.StatusBadRequest},
+		{"missing instance and volume", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, true, false, http.StatusBadRequest},
+		{"missing volume", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, true, false, http.StatusNotFound},
+		{"already attached", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, false, true, http.StatusBadRequest},
+		{"valid instance", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, false, false, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api := NewAPI()
 			instance, err := api.Inject(linodego.Instance{})
 			require.NoError(t, err)
-			volume, err := api.Inject(linodego.Volume{Label: "original", Tags: []string{"tag"}})
+			vol := linodego.Volume{Label: "original", Tags: []string{"tag"}}
+			if tc.alreadyAttached {
+				vol.LinodeID = &instance.ID
+			}
+			volume, err := api.Inject(vol)
 			require.NoError(t, err)
 			id := volume.ID
 			if tc.missingVolume {
