@@ -31,3 +31,6 @@ type LinodeClient interface {
 
 	NewEventPoller(context.Context, any, linodego.EntityType, linodego.EventAction) (*linodego.EventPoller, error)
 }
+
+// linodego.Client implements the LinodeClient interface.
+var _ LinodeClient = &linodego.Client{}
