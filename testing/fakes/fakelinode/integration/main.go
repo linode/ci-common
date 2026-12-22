@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +22,7 @@ import (
 const (
 	readHeaderTimeout  = 5 * time.Second
 	maxRequestBodySize = 1 << 20
+	minPageSize        = 25
 	maxPageSize        = 500
 )
 
@@ -68,6 +68,12 @@ func newHandler(api *fakelinode.API, regionID string) http.Handler {
 	mux.HandleFunc("/v4/linode/instances/{id}/configs", func(writer http.ResponseWriter, request *http.Request) {
 		handleInstanceConfigs(api, writer, request)
 	})
+	mux.HandleFunc("/v4/linode/instances/{id}/volumes", func(writer http.ResponseWriter, request *http.Request) {
+		handleInstanceVolumes(api, writer, request)
+	})
+	mux.HandleFunc("/v4/linode/instances/{id}/disks", func(writer http.ResponseWriter, request *http.Request) {
+		handleInstanceDisks(api, writer, request)
+	})
 	mux.HandleFunc("/v4/regions", func(writer http.ResponseWriter, request *http.Request) {
 		handleRegions(api, regionID, writer, request)
 	})
@@ -86,13 +92,36 @@ func newHandler(api *fakelinode.API, regionID string) http.Handler {
 	mux.HandleFunc("/v4/volumes/{id}/attach", func(writer http.ResponseWriter, request *http.Request) {
 		handleVolumeAttach(api, writer, request)
 	})
+	mux.HandleFunc("/v4/volumes/{id}/detach", func(writer http.ResponseWriter, request *http.Request) {
+		handleVolumeDetach(api, writer, request)
+	})
+	mux.HandleFunc("/v4/volumes/{id}/clone", func(writer http.ResponseWriter, request *http.Request) {
+		handleVolumeClone(api, writer, request)
+	})
 	mux.HandleFunc("/", handleUnsupported)
 
 	return mux
 }
 
 func handleInstances(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {
-	if !allowMethod(writer, request, http.MethodPost) {
+	if !allowMethod(writer, request, http.MethodGet, http.MethodPost) {
+		return
+	}
+	if request.Method == http.MethodGet {
+		page, pageSize, ok := listOptions(writer, request)
+		if !ok {
+			return
+		}
+		instances, err := api.ListInstances(request.Context(), &linodego.ListOptions{Filter: request.Header.Get("X-Filter")})
+		if err != nil {
+			writeError(writer, err)
+			return
+		}
+		result := make([]instanceResponse, 0, len(instances))
+		for _, instance := range instances {
+			result = append(result, responseInstance(instance))
+		}
+		writePage(writer, page, pageSize, result)
 		return
 	}
 	opts, ok := decodeBody[linodego.InstanceCreateOptions](writer, request)
@@ -104,9 +133,14 @@ func handleInstances(api *fakelinode.API, writer http.ResponseWriter, request *h
 		status = linodego.InstanceOffline
 	}
 	instance := linodego.Instance{
-		Label: opts.Label, Region: opts.Region, Type: opts.Type,
-		Image: opts.Image, Tags: opts.Tags, Status: status,
-		InterfaceGeneration: opts.InterfaceGeneration, DiskEncryption: opts.DiskEncryption,
+		Label:               opts.Label,
+		Region:              opts.Region,
+		Type:                opts.Type,
+		Image:               opts.Image,
+		Tags:                opts.Tags,
+		Status:              status,
+		InterfaceGeneration: opts.InterfaceGeneration,
+		DiskEncryption:      opts.DiskEncryption,
 	}
 	injected, err := api.Inject(instance)
 	if err != nil {
@@ -182,10 +216,16 @@ func handleInstanceConfigs(api *fakelinode.API, writer http.ResponseWriter, requ
 	}
 	now := time.Now()
 	config := linodego.InstanceConfig{
-		Label: opts.Label, Comments: opts.Comments,
-		Devices: &opts.Devices, Helpers: opts.Helpers, MemoryLimit: opts.MemoryLimit,
-		Kernel: opts.Kernel, RunLevel: opts.RunLevel, VirtMode: opts.VirtMode,
-		Created: &now, Updated: &now,
+		Label:       opts.Label,
+		Comments:    opts.Comments,
+		Devices:     &opts.Devices,
+		Helpers:     opts.Helpers,
+		MemoryLimit: opts.MemoryLimit,
+		Kernel:      opts.Kernel,
+		RunLevel:    opts.RunLevel,
+		VirtMode:    opts.VirtMode,
+		Created:     &now,
+		Updated:     &now,
 	}
 	if opts.RootDevice != nil {
 		config.RootDevice = *opts.RootDevice
@@ -199,7 +239,9 @@ func handleInstanceConfigs(api *fakelinode.API, writer http.ResponseWriter, requ
 		return
 	}
 	writeJSON(writer, http.StatusOK, instanceConfigResponse{
-		InstanceConfig: *created, Created: apiTime(created.Created), Updated: apiTime(created.Updated),
+		InstanceConfig: *created,
+		Created:        apiTime(created.Created),
+		Updated:        apiTime(created.Updated),
 	})
 }
 
@@ -238,12 +280,11 @@ func handleVolumes(api *fakelinode.API, writer http.ResponseWriter, request *htt
 		if !ok {
 			return
 		}
-		volumes, err := api.ListVolumes(request.Context(), nil)
+		volumes, err := api.ListVolumes(request.Context(), &linodego.ListOptions{Filter: request.Header.Get("X-Filter")})
 		if err != nil {
 			writeError(writer, err)
 			return
 		}
-		slices.SortFunc(volumes, func(a, b linodego.Volume) int { return cmp.Compare(a.ID, b.ID) })
 		result := make([]volumeResponse, 0, len(volumes))
 		for _, volume := range volumes {
 			result = append(result, responseVolume(volume))
@@ -255,11 +296,6 @@ func handleVolumes(api *fakelinode.API, writer http.ResponseWriter, request *htt
 			return
 		}
 		volume, err := api.CreateVolume(request.Context(), opts)
-		if err != nil {
-			writeError(writer, err)
-			return
-		}
-		volume, err = api.Mutate(volume.ID, func(vol *linodego.Volume) { vol.Status = linodego.VolumeActive })
 		if err != nil {
 			writeError(writer, err)
 			return
@@ -322,11 +358,12 @@ func handleVolumeResize(api *fakelinode.API, writer http.ResponseWriter, request
 		writeError(writer, err)
 		return
 	}
-	if _, err := api.Mutate(id, func(vol *linodego.Volume) { vol.Status = linodego.VolumeActive }); err != nil {
+	volume, err := api.GetVolume(request.Context(), id)
+	if err != nil {
 		writeError(writer, err)
 		return
 	}
-	writeJSON(writer, http.StatusOK, struct{}{})
+	writeJSON(writer, http.StatusOK, responseVolume(*volume))
 }
 
 func handleVolumeAttach(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {
@@ -345,22 +382,7 @@ func handleVolumeAttach(api *fakelinode.API, writer http.ResponseWriter, request
 		writeAPIError(writer, http.StatusBadRequest, "Invalid instance ID")
 		return
 	}
-	instance, err := api.GetInstance(request.Context(), opts.LinodeID)
-	if err != nil {
-		writeError(writer, err)
-		return
-	}
-	if opts.ConfigID != 0 {
-		if _, err := api.Get(linodego.InstanceConfig{ID: opts.ConfigID}); err != nil {
-			writeAPIError(writer, http.StatusNotFound, "Instance configuration not found")
-			return
-		}
-	}
-	if _, err := api.AttachVolume(request.Context(), id, &opts); err != nil {
-		writeError(writer, err)
-		return
-	}
-	volume, err := api.Mutate(id, func(vol *linodego.Volume) { vol.LinodeLabel = instance.Label })
+	volume, err := api.AttachVolume(request.Context(), id, &opts)
 	if err != nil {
 		writeError(writer, err)
 		return
@@ -379,7 +401,11 @@ type instanceResponse struct {
 }
 
 func responseInstance(instance linodego.Instance) instanceResponse {
-	return instanceResponse{Instance: instance, Created: apiTime(instance.Created), Updated: apiTime(instance.Updated)}
+	return instanceResponse{
+		Instance: instance,
+		Created:  apiTime(instance.Created),
+		Updated:  apiTime(instance.Updated),
+	}
 }
 
 type instanceConfigResponse struct {
@@ -395,7 +421,11 @@ type volumeResponse struct {
 }
 
 func responseVolume(volume linodego.Volume) volumeResponse {
-	return volumeResponse{Volume: volume, Created: apiTime(volume.Created), Updated: apiTime(volume.Updated)}
+	return volumeResponse{
+		Volume:  volume,
+		Created: apiTime(volume.Created),
+		Updated: apiTime(volume.Updated),
+	}
 }
 
 func apiTime(t *time.Time) *string {
@@ -436,10 +466,6 @@ func decodeBody[T any](writer http.ResponseWriter, request *http.Request) (T, bo
 }
 
 func listOptions(writer http.ResponseWriter, request *http.Request) (page, pageSize int, ok bool) {
-	if request.Header.Get("X-Filter") != "" {
-		writeAPIError(writer, http.StatusBadRequest, "Filtering is not implemented")
-		return 0, 0, false
-	}
 	for key := range request.URL.Query() {
 		if key != "page" && key != "page_size" {
 			writeAPIError(writer, http.StatusBadRequest, "Unsupported query parameter: "+key)
@@ -457,7 +483,7 @@ func listOptions(writer http.ResponseWriter, request *http.Request) (page, pageS
 				return 0, 0, false
 			}
 			value, err := strconv.Atoi(raw[0])
-			if err != nil || value < 1 || (option.name == "page_size" && value > maxPageSize) {
+			if err != nil || value < 1 || (option.name == "page_size" && (value < minPageSize || value > maxPageSize)) {
 				writeAPIError(writer, http.StatusBadRequest, "Invalid "+option.name)
 				return 0, 0, false
 			}
@@ -479,7 +505,12 @@ func writePage[T any](writer http.ResponseWriter, page, pageSize int, values []T
 		Page    int `json:"page"`
 		Pages   int `json:"pages"`
 		Results int `json:"results"`
-	}{values[start:end], page, pages, len(values)})
+	}{
+		values[start:end],
+		page,
+		pages,
+		len(values),
+	})
 }
 
 func allowMethod(writer http.ResponseWriter, request *http.Request, methods ...string) bool {
@@ -523,4 +554,96 @@ func writeJSON(writer http.ResponseWriter, status int, value any) {
 	if _, err := fmt.Fprintln(writer, string(data)); err != nil {
 		log.Printf("writing HTTP response: %v", err)
 	}
+}
+
+func handleInstanceVolumes(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {
+	if !allowMethod(writer, request, http.MethodGet) {
+		return
+	}
+	id, ok := resourceID(writer, request, "instance")
+	if !ok {
+		return
+	}
+	page, pageSize, ok := listOptions(writer, request)
+	if !ok {
+		return
+	}
+	volumes, err := api.ListInstanceVolumes(request.Context(), id, &linodego.ListOptions{Filter: request.Header.Get("X-Filter")})
+	if err != nil {
+		writeError(writer, err)
+		return
+	}
+	result := make([]volumeResponse, 0, len(volumes))
+	for _, volume := range volumes {
+		result = append(result, responseVolume(volume))
+	}
+	writePage(writer, page, pageSize, result)
+}
+
+func handleInstanceDisks(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {
+	if !allowMethod(writer, request, http.MethodGet) {
+		return
+	}
+	id, ok := resourceID(writer, request, "instance")
+	if !ok {
+		return
+	}
+	page, pageSize, ok := listOptions(writer, request)
+	if !ok {
+		return
+	}
+	disks, err := api.ListInstanceDisks(request.Context(), id, &linodego.ListOptions{Filter: request.Header.Get("X-Filter")})
+	if err != nil {
+		writeError(writer, err)
+		return
+	}
+	type diskResponse struct {
+		linodego.InstanceDisk
+		Created *string `json:"created"`
+		Updated *string `json:"updated"`
+	}
+	result := make([]diskResponse, 0, len(disks))
+	for _, disk := range disks {
+		result = append(result, diskResponse{
+			InstanceDisk: disk,
+			Created:      apiTime(disk.Created),
+			Updated:      apiTime(disk.Updated),
+		})
+	}
+	writePage(writer, page, pageSize, result)
+}
+
+func handleVolumeDetach(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {
+	if !allowMethod(writer, request, http.MethodPost) {
+		return
+	}
+	id, ok := volumeID(writer, request)
+	if !ok {
+		return
+	}
+	if err := api.DetachVolume(request.Context(), id); err != nil {
+		writeError(writer, err)
+		return
+	}
+	writeJSON(writer, http.StatusOK, struct{}{})
+}
+
+func handleVolumeClone(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {
+	if !allowMethod(writer, request, http.MethodPost) {
+		return
+	}
+	id, ok := volumeID(writer, request)
+	if !ok {
+		return
+	}
+	opts, ok := decodeBody[linodego.VolumeCloneOptions](writer, request)
+	if !ok {
+		return
+	}
+	volume, err := api.CloneVolume(request.Context(), id, opts)
+	if err != nil {
+		writeError(writer, err)
+		return
+	}
+	writeJSON(writer, http.StatusOK, responseVolume(*volume))
 }

@@ -41,7 +41,11 @@ func TestFaultBeforeEachOperation(t *testing.T) {
 			t.Parallel()
 
 			api := NewAPI()
-			require.NoError(t, api.InjectFault(FaultRule{Operation: tc.name, Err: injected, Times: 1}))
+			require.NoError(t, api.InjectFault(FaultRule{
+				Operation: tc.name,
+				Err:       injected,
+				Times:     1,
+			}))
 			require.ErrorIs(t, tc.call(api), injected)
 		})
 	}
@@ -52,14 +56,23 @@ func TestFaultRulesMatchFIFOAndClear(t *testing.T) {
 
 	ctx := t.Context()
 	api := NewAPI()
-	first, err := api.CreateVolume(ctx, linodego.VolumeCreateOptions{})
+	first, err := createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{})
 	require.NoError(t, err)
-	second, err := api.CreateVolume(ctx, linodego.VolumeCreateOptions{})
+	second, err := createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{})
 	require.NoError(t, err)
 	one, two, persistent := errors.New("one"), errors.New("two"), errors.New("persistent")
 	id := first.ID
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, ResourceID: &id, Err: one, Times: 2}))
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Err: two, Times: 1}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation:  GetVolume,
+		ResourceID: &id,
+		Err:        one,
+		Times:      2,
+	}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: GetVolume,
+		Err:       two,
+		Times:     1,
+	}))
 	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Err: persistent}))
 	id = second.ID
 
@@ -78,7 +91,12 @@ func TestFaultRulesMatchFIFOAndClear(t *testing.T) {
 	require.NoError(t, err)
 
 	region := "one"
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetRegion, RegionID: &region, Err: one, Times: 1}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: GetRegion,
+		RegionID:  &region,
+		Err:       one,
+		Times:     1,
+	}))
 	_, err = api.GetRegion(ctx, "other")
 	require.ErrorIs(t, err, errNotFound)
 	_, err = api.GetRegion(ctx, "one")
@@ -90,10 +108,14 @@ func TestFaultBeforeMutationLeavesStateUnchanged(t *testing.T) {
 
 	ctx := t.Context()
 	api := NewAPI()
-	created, err := api.CreateVolume(ctx, linodego.VolumeCreateOptions{Label: "original"})
+	created, err := createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{Label: "original"})
 	require.NoError(t, err)
 	injected := errors.New("injected")
-	require.NoError(t, api.InjectFault(FaultRule{Operation: UpdateVolume, Err: injected, Times: 1}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: UpdateVolume,
+		Err:       injected,
+		Times:     1,
+	}))
 	_, err = api.UpdateVolume(ctx, created.ID, linodego.VolumeUpdateOptions{Label: "changed"})
 	require.ErrorIs(t, err, injected)
 	volume, err := api.GetVolume(ctx, created.ID)
@@ -109,10 +131,14 @@ func TestConcurrentCallsConsumeFaultOnce(t *testing.T) {
 	const count = 50
 	ctx := t.Context()
 	api := NewAPI()
-	created, err := api.CreateVolume(ctx, linodego.VolumeCreateOptions{})
+	created, err := createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{})
 	require.NoError(t, err)
 	injected := errors.New("injected")
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Err: injected, Times: 1}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: GetVolume,
+		Err:       injected,
+		Times:     1,
+	}))
 	start := make(chan struct{})
 	results := make(chan error, count)
 	for range count {
@@ -143,31 +169,44 @@ func TestFaultAfterCommit(t *testing.T) {
 	injected := errors.New("response lost")
 	set := func(operation Operation) {
 		t.Helper()
-		require.NoError(t, api.InjectFault(FaultRule{Operation: operation, Phase: FaultAfter, Err: injected, Times: 1}))
+		require.NoError(t, api.InjectFault(FaultRule{
+			Operation: operation,
+			Phase:     FaultAfter,
+			Err:       injected,
+			Times:     1,
+		}))
 	}
 
 	set(CreateVolume)
-	created, err := api.CreateVolume(ctx, linodego.VolumeCreateOptions{Label: "created"})
+	created, err := createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{Label: "created"})
 	require.Nil(t, created)
 	require.ErrorIs(t, err, injected)
 	volumes, err := api.ListVolumes(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, volumes, 1)
 	id := volumes[0].ID
+	_, err = api.Mutate(instance.ID, func(inst *linodego.Instance) { inst.Region = volumes[0].Region })
+	require.NoError(t, err)
+	_, err = api.Inject(linodego.InstanceConfig{}, WithInstance(instance.ID))
+	require.NoError(t, err)
+	_, err = api.Mutate(id, func(volume *linodego.Volume) { volume.Status = linodego.VolumeActive })
+	require.NoError(t, err)
 
 	set(UpdateVolume)
 	_, err = api.UpdateVolume(ctx, id, linodego.VolumeUpdateOptions{Label: "updated"})
 	require.ErrorIs(t, err, injected)
 	set(ResizeVolume)
-	require.ErrorIs(t, api.ResizeVolume(ctx, id, linodego.VolumeResizeOptions{Size: 20}), injected)
+	require.ErrorIs(t, api.ResizeVolume(ctx, id, linodego.VolumeResizeOptions{Size: 30}), injected)
 	set(AttachVolume)
 	_, err = api.AttachVolume(ctx, id, &linodego.VolumeAttachOptions{LinodeID: instance.ID})
 	require.ErrorIs(t, err, injected)
 	volume, err := api.GetVolume(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "updated", volume.Label)
-	require.Equal(t, 20, volume.Size)
+	require.Equal(t, 30, volume.Size)
 	require.Equal(t, instance.ID, *volume.LinodeID)
+	_, err = api.Mutate(id, func(volume *linodego.Volume) { volume.Status = linodego.VolumeActive })
+	require.NoError(t, err)
 
 	set(CloneVolume)
 	_, err = api.CloneVolume(ctx, id, linodego.VolumeCloneOptions{Label: "clone"})
@@ -195,21 +234,33 @@ func TestFaultDoesNotAffectInternalCalls(t *testing.T) {
 
 	ctx := t.Context()
 	api := NewAPI()
-	original, err := api.CreateVolume(ctx, linodego.VolumeCreateOptions{})
+	original, err := createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{})
 	require.NoError(t, err)
 	injected := errors.New("injected")
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Err: injected, Times: 1}))
-	require.NoError(t, api.InjectFault(FaultRule{Operation: CreateVolume, Err: injected, Times: 1}))
-	_, err = api.CloneVolume(ctx, original.ID, linodego.VolumeCloneOptions{})
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: GetVolume,
+		Err:       injected,
+		Times:     1,
+	}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: CreateVolume,
+		Err:       injected,
+		Times:     1,
+	}))
+	_, err = api.CloneVolume(ctx, original.ID, linodego.VolumeCloneOptions{Label: "cloned"})
 	require.NoError(t, err)
 	_, err = api.GetVolume(ctx, original.ID)
 	require.ErrorIs(t, err, injected)
-	_, err = api.CreateVolume(ctx, linodego.VolumeCreateOptions{})
+	_, err = createVolumeForTest(ctx, api, linodego.VolumeCreateOptions{})
 	require.ErrorIs(t, err, injected)
 
 	_, err = api.Mutate(original.ID, func(volume *linodego.Volume) { volume.Status = linodego.VolumeActive })
 	require.NoError(t, err)
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Err: injected, Times: 1}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: GetVolume,
+		Err:       injected,
+		Times:     1,
+	}))
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_, err = api.WaitForVolumeStatus(waitCtx, original.ID, linodego.VolumeActive)
@@ -222,25 +273,32 @@ func TestFaultWaitForContext(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	volume, err := api.CreateVolume(context.Background(), linodego.VolumeCreateOptions{})
+	volume, err := createVolumeForTest(context.Background(), api, linodego.VolumeCreateOptions{})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	require.NoError(t, api.InjectFault(FaultRule{
-		Operation: ResizeVolume, Phase: FaultAfter, Times: 1, WaitForContext: true,
+		Operation:      ResizeVolume,
+		Phase:          FaultAfter,
+		Times:          1,
+		WaitForContext: true,
 	}))
 	done := make(chan error, 1)
-	go func() { done <- api.ResizeVolume(ctx, volume.ID, linodego.VolumeResizeOptions{Size: 20}) }()
+	go func() { done <- api.ResizeVolume(ctx, volume.ID, linodego.VolumeResizeOptions{Size: 30}) }()
 	require.Eventually(t, func() bool {
 		got, getErr := api.GetVolume(context.Background(), volume.ID)
-		return getErr == nil && got.Size == 20
+		return getErr == nil && got.Size == 30
 	}, time.Second, time.Millisecond)
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 
 	ctx, cancel = context.WithCancel(context.Background())
 	cancel()
-	require.NoError(t, api.InjectFault(FaultRule{Operation: GetVolume, Times: 1, WaitForContext: true}))
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation:      GetVolume,
+		Times:          1,
+		WaitForContext: true,
+	}))
 	_, err = api.GetVolume(ctx, volume.ID)
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -254,13 +312,38 @@ func TestInvalidFaultRules(t *testing.T) {
 		rule FaultRule
 	}{
 		{"unknown operation", FaultRule{Operation: "Unknown", Err: injected}},
-		{"conflicting selectors", FaultRule{Operation: GetVolume, ResourceID: new(1), RegionID: new("region"), Err: injected}},
-		{"unsupported selector", FaultRule{Operation: CreateVolume, ResourceID: new(1), Err: injected}},
-		{"post-commit read fault", FaultRule{Operation: GetVolume, Phase: FaultAfter, Err: injected}},
-		{"invalid phase", FaultRule{Operation: GetVolume, Phase: 2, Err: injected}},
-		{"negative count", FaultRule{Operation: GetVolume, Times: -1, Err: injected}},
+		{"conflicting selectors", FaultRule{
+			Operation:  GetVolume,
+			ResourceID: new(1),
+			RegionID:   new("region"),
+			Err:        injected,
+		}},
+		{"unsupported selector", FaultRule{
+			Operation:  CreateVolume,
+			ResourceID: new(1),
+			Err:        injected,
+		}},
+		{"post-commit read fault", FaultRule{
+			Operation: GetVolume,
+			Phase:     FaultAfter,
+			Err:       injected,
+		}},
+		{"invalid phase", FaultRule{
+			Operation: GetVolume,
+			Phase:     2,
+			Err:       injected,
+		}},
+		{"negative count", FaultRule{
+			Operation: GetVolume,
+			Times:     -1,
+			Err:       injected,
+		}},
 		{"no failure", FaultRule{Operation: GetVolume}},
-		{"conflicting failures", FaultRule{Operation: GetVolume, Err: injected, WaitForContext: true}},
+		{"conflicting failures", FaultRule{
+			Operation:      GetVolume,
+			Err:            injected,
+			WaitForContext: true,
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

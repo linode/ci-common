@@ -23,20 +23,21 @@ var errNotFound = &linodego.Error{
 }
 
 // API is an in-memory implementation of the Linode API for tests.
-//
-//nolint:gocritic // The embedded mutex is part of the existing public API.
 type API struct {
-	// share a single lock for access to all maps
-	sync.RWMutex
+	// mu protects the resource maps and ID counters.
+	mu sync.RWMutex
 
-	instances                                              map[int]linodego.Instance
-	volumes                                                map[int]linodego.Volume
-	disks                                                  map[int]linodego.InstanceDisk
-	configs                                                map[int]linodego.InstanceConfig
-	diskInstances                                          map[int]int
-	configInstances                                        map[int]int
-	nextInstanceID, nextDiskID, nextConfigID, nextRegionID int
-	nextVolumeID                                           int
+	instances       map[int]linodego.Instance
+	volumes         map[int]linodego.Volume
+	disks           map[int]linodego.InstanceDisk
+	configs         map[int]linodego.InstanceConfig
+	diskInstances   map[int]int
+	configInstances map[int]int
+	nextInstanceID  int
+	nextDiskID      int
+	nextConfigID    int
+	nextRegionID    int
+	nextVolumeID    int
 
 	regions map[string]linodego.Region
 
@@ -62,12 +63,12 @@ func NewAPI() *API {
 // ListInstances returns deep clones of the stored instances.
 func (f *API) ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Instance, error) {
 	return withFault(ctx, f, ListInstances, nil, nil, func() ([]linodego.Instance, error) {
-		f.RLock()
+		f.mu.RLock()
 		instances := make([]linodego.Instance, 0, len(f.instances))
 		for _, instance := range f.instances {
 			instances = append(instances, cloneInstance(instance))
 		}
-		f.RUnlock()
+		f.mu.RUnlock()
 
 		return paginate(instances, opts, func(a, b linodego.Instance) int { return cmp.Compare(a.ID, b.ID) })
 	})
@@ -78,12 +79,12 @@ func (f *API) ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]
 // Filtering is not supported.
 func (f *API) ListVolumes(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Volume, error) {
 	return withFault(ctx, f, ListVolumes, nil, nil, func() ([]linodego.Volume, error) {
-		f.RLock()
+		f.mu.RLock()
 		volumes := make([]linodego.Volume, 0, len(f.volumes))
 		for _, volume := range f.volumes {
 			volumes = append(volumes, cloneVolume(volume))
 		}
-		f.RUnlock()
+		f.mu.RUnlock()
 
 		return paginate(volumes, opts, func(a, b linodego.Volume) int { return cmp.Compare(a.ID, b.ID) })
 	})
@@ -92,7 +93,11 @@ func (f *API) ListVolumes(ctx context.Context, opts *linodego.ListOptions) ([]li
 // ListInstanceVolumes returns deep clones of the volumes attached to the instance.
 func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.Volume, error) {
 	return withFault(ctx, f, ListInstanceVolumes, &id, nil, func() ([]linodego.Volume, error) {
-		f.RLock()
+		f.mu.RLock()
+		if _, ok := f.instances[id]; !ok {
+			f.mu.RUnlock()
+			return nil, errNotFound
+		}
 		volumes := make([]linodego.Volume, 0, len(f.volumes))
 		for _, volume := range f.volumes {
 			linodeID := clonePointer(volume.LinodeID)
@@ -100,7 +105,7 @@ func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.Li
 				volumes = append(volumes, cloneVolume(volume))
 			}
 		}
-		f.RUnlock()
+		f.mu.RUnlock()
 
 		return paginate(volumes, opts, func(a, b linodego.Volume) int { return cmp.Compare(a.ID, b.ID) })
 	})
@@ -109,9 +114,9 @@ func (f *API) ListInstanceVolumes(ctx context.Context, id int, opts *linodego.Li
 // ListInstanceDisks returns deep clones of the stored disks.
 func (f *API) ListInstanceDisks(ctx context.Context, id int, opts *linodego.ListOptions) ([]linodego.InstanceDisk, error) {
 	return withFault(ctx, f, ListInstanceDisks, &id, nil, func() ([]linodego.InstanceDisk, error) {
-		f.RLock()
+		f.mu.RLock()
 		if _, ok := f.instances[id]; !ok {
-			f.RUnlock()
+			f.mu.RUnlock()
 			return nil, errNotFound
 		}
 		disks := make([]linodego.InstanceDisk, 0)
@@ -120,32 +125,40 @@ func (f *API) ListInstanceDisks(ctx context.Context, id int, opts *linodego.List
 				disks = append(disks, cloneDisk(disk))
 			}
 		}
-		f.RUnlock()
+		f.mu.RUnlock()
 
 		return paginate(disks, opts, func(a, b linodego.InstanceDisk) int { return cmp.Compare(a.ID, b.ID) })
 	})
 }
 
 func paginate[T any](resources []T, opts *linodego.ListOptions, compare func(T, T) int) ([]T, error) {
-	const maxPageSize = 500
-	pageSize := 100
-	page := 0
-	if opts != nil {
-		if opts.Filter != "" {
-			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "filtering is not implemented"}
-		}
-		if opts.PageSize > maxPageSize {
-			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "page size must not exceed 500"}
-		}
-		if opts.PageSize > 0 {
-			pageSize = opts.PageSize
-		}
-		if opts.PageOptions != nil {
-			page = opts.Page
-		}
+	pageSize, page, err := paginationOptions(opts)
+	if err != nil {
+		return nil, err
 	}
 
-	slices.SortFunc(resources, compare)
+	var orderBy string
+	var descending bool
+	if opts != nil {
+		var err error
+		resources, orderBy, descending, err = filterResources(resources, opts.Filter)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(resources, func(left, right T) int {
+		order := compare(left, right)
+		if orderBy != "" {
+			order = compareResourceFields(left, right, orderBy)
+			if order == 0 {
+				order = compare(left, right)
+			}
+		}
+		if descending {
+			return -order
+		}
+		return order
+	})
 	pages := (len(resources) + pageSize - 1) / pageSize
 	if opts != nil {
 		if opts.PageOptions == nil {
@@ -170,11 +183,32 @@ func paginate[T any](resources []T, opts *linodego.ListOptions, compare func(T, 
 	return resources, nil
 }
 
+func paginationOptions(opts *linodego.ListOptions) (pageSize, page int, err error) {
+	const minPageSize, maxPageSize = 25, 500
+	pageSize = 100
+	if opts == nil {
+		return pageSize, 0, nil
+	}
+	if opts.PageSize != 0 && (opts.PageSize < minPageSize || opts.PageSize > maxPageSize) {
+		return 0, 0, &linodego.Error{Code: http.StatusBadRequest, Message: "page size must be between 25 and 500"}
+	}
+	if opts.PageSize > 0 {
+		pageSize = opts.PageSize
+	}
+	if opts.PageOptions != nil {
+		page = opts.Page
+		if page < 0 {
+			return 0, 0, invalidVolume("page must be positive")
+		}
+	}
+	return pageSize, page, nil
+}
+
 // GetRegion returns a deep clone of the stored region.
 func (f *API) GetRegion(ctx context.Context, id string) (*linodego.Region, error) {
 	return withFault(ctx, f, GetRegion, nil, &id, func() (*linodego.Region, error) {
-		f.RLock()
-		defer f.RUnlock()
+		f.mu.RLock()
+		defer f.mu.RUnlock()
 
 		region, ok := f.regions[id]
 		if !ok {
@@ -189,8 +223,8 @@ func (f *API) GetRegion(ctx context.Context, id string) (*linodego.Region, error
 // GetInstance returns a deep clone of the stored instance.
 func (f *API) GetInstance(ctx context.Context, id int) (*linodego.Instance, error) {
 	return withFault(ctx, f, GetInstance, &id, nil, func() (*linodego.Instance, error) {
-		f.RLock()
-		defer f.RUnlock()
+		f.mu.RLock()
+		defer f.mu.RUnlock()
 
 		instance, ok := f.instances[id]
 		if !ok {
@@ -217,8 +251,8 @@ func (f *API) CreateVolume(ctx context.Context, opts linodego.VolumeCreateOption
 }
 
 func (f *API) getVolume(_ context.Context, id int) (*linodego.Volume, error) {
-	f.RLock()
-	defer f.RUnlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	volume, ok := f.volumes[id]
 
 	if !ok {
@@ -230,20 +264,74 @@ func (f *API) getVolume(_ context.Context, id int) (*linodego.Volume, error) {
 }
 
 func (f *API) createVolume(_ context.Context, opts linodego.VolumeCreateOptions) (*linodego.Volume, error) {
-	f.Lock()
-	defer f.Unlock()
-	return createVolumeLocked(f, opts), nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := validateVolumeCreateOptionsLocked(f, &opts); err != nil {
+		return nil, err
+	}
+	configID := 0
+	if opts.LinodeID != 0 {
+		var err error
+		configID, err = attachmentConfigLocked(f, opts.LinodeID, opts.ConfigID, opts.PersistAcrossBoots, opts.Region)
+		if err != nil {
+			return nil, err
+		}
+	}
+	volume := createVolumeLocked(f, opts)
+	if err := attachConfigLocked(f, configID, volume.ID, opts.LinodeID); err != nil {
+		delete(f.volumes, volume.ID)
+		return nil, err
+	}
+	if volume.LinodeID != nil {
+		volume.LinodeLabel = f.instances[*volume.LinodeID].Label
+	}
+	volume.Status = linodego.VolumeStatus("creating")
+	f.volumes[volume.ID] = cloneVolume(*volume)
+	finishVolumeTransition(f, volume.ID, volume.Status)
+	return volume, nil
+}
+
+func validateVolumeCreateOptionsLocked(api *API, opts *linodego.VolumeCreateOptions) error {
+	if err := validateVolumeLabel(opts.Label); err != nil {
+		return err
+	}
+	if opts.Size == 0 {
+		opts.Size = defaultVolumeSize
+	}
+	if opts.Size < minVolumeSize || opts.Size > maxVolumeSize {
+		return invalidVolume("invalid volume size")
+	}
+	if opts.Encryption == "" {
+		opts.Encryption = "enabled"
+	}
+	if opts.Encryption != "enabled" && opts.Encryption != "disabled" {
+		return invalidVolume("invalid encryption")
+	}
+	if opts.LinodeID == 0 && opts.ConfigID != 0 {
+		return invalidVolume("config ID requires an instance")
+	}
+	if opts.LinodeID != 0 && opts.Region == "" {
+		instance, ok := api.instances[opts.LinodeID]
+		if !ok {
+			return invalidVolume("instance not found")
+		}
+		opts.Region = instance.Region
+	}
+	if _, ok := api.regions[opts.Region]; !ok {
+		return invalidVolume("region not found")
+	}
+	return nil
 }
 
 // createVolumeLocked creates and inserts a volume with f locked.
 func createVolumeLocked(api *API, opts linodego.VolumeCreateOptions) *linodego.Volume {
-	// TODO: not all create options are handled; missing ConfigID and PersistAcrossBoots
 	volume := linodego.Volume{
-		Label:      opts.Label,
-		Region:     opts.Region,
-		Size:       opts.Size,
-		Tags:       opts.Tags,
-		Encryption: opts.Encryption,
+		Label:          opts.Label,
+		Region:         opts.Region,
+		Size:           opts.Size,
+		Tags:           opts.Tags,
+		Encryption:     opts.Encryption,
+		FilesystemPath: volumePath(opts.Label),
 	}
 
 	if opts.LinodeID != NonInstanceID {
@@ -267,28 +355,38 @@ func createVolumeLocked(api *API, opts linodego.VolumeCreateOptions) *linodego.V
 // Cloned volumes are always detached from the original volume's instance.
 func (f *API) CloneVolume(ctx context.Context, id int, opts linodego.VolumeCloneOptions) (*linodego.Volume, error) {
 	return withFault(ctx, f, CloneVolume, &id, nil, func() (*linodego.Volume, error) {
-		f.Lock()
-		defer f.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		original, ok := f.volumes[id]
 		if !ok {
 			return nil, errNotFound
 		}
+		if original.Status != linodego.VolumeActive {
+			return nil, volumeStateError("clone")
+		}
+		if err := validateVolumeLabel(opts.Label); err != nil {
+			return nil, err
+		}
 		original = cloneVolume(original)
-		return createVolumeLocked(f, linodego.VolumeCreateOptions{
+		cloned := createVolumeLocked(f, linodego.VolumeCreateOptions{
 			Label:      opts.Label,
 			Region:     original.Region,
 			Size:       original.Size,
 			Tags:       original.Tags,
 			Encryption: original.Encryption,
-		}), nil
+		})
+		cloned.Status = linodego.VolumeStatus("creating")
+		f.volumes[cloned.ID] = cloneVolume(*cloned)
+		finishVolumeTransition(f, cloned.ID, cloned.Status)
+		return cloned, nil
 	})
 }
 
 // UpdateVolume updates the specified volume.
 func (f *API) UpdateVolume(ctx context.Context, id int, opts linodego.VolumeUpdateOptions) (*linodego.Volume, error) {
 	return withFault(ctx, f, UpdateVolume, &id, nil, func() (*linodego.Volume, error) {
-		f.Lock()
-		defer f.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
 
 		volume, ok := f.volumes[id]
 		if !ok {
@@ -296,7 +394,11 @@ func (f *API) UpdateVolume(ctx context.Context, id int, opts linodego.VolumeUpda
 		}
 
 		if opts.Label != "" {
+			if err := validateVolumeLabel(opts.Label); err != nil {
+				return nil, err
+			}
 			volume.Label = opts.Label
+			volume.FilesystemPath = volumePath(opts.Label)
 		}
 		if opts.Tags != nil {
 			volume.Tags = opts.Tags
@@ -318,10 +420,11 @@ func (f *API) AttachVolume(ctx context.Context, id int, opts *linodego.VolumeAtt
 			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "missing attach options"}
 		}
 
-		f.Lock()
-		defer f.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
 
-		if _, ok := f.instances[opts.LinodeID]; !ok {
+		instance, ok := f.instances[opts.LinodeID]
+		if !ok {
 			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "instance not found"}
 		}
 
@@ -333,10 +436,22 @@ func (f *API) AttachVolume(ctx context.Context, id int, opts *linodego.VolumeAtt
 		if volume.LinodeID != nil {
 			return nil, &linodego.Error{Code: http.StatusBadRequest, Message: "volume already attached"}
 		}
+		configID, err := attachmentConfigLocked(f, opts.LinodeID, opts.ConfigID, opts.PersistAcrossBoots, volume.Region)
+		if err != nil {
+			return nil, err
+		}
+		if err := attachConfigLocked(f, configID, volume.ID, instance.ID); err != nil {
+			return nil, err
+		}
 
 		volume.LinodeID = &opts.LinodeID
+		volume.LinodeLabel = instance.Label
+		volume.IOReady = false
+		now := time.Now()
+		volume.Updated = &now
 
 		f.volumes[id] = cloneVolume(volume)
+		finishVolumeAttachment(f, id, instance.ID)
 
 		return &volume, nil
 	})
@@ -345,15 +460,23 @@ func (f *API) AttachVolume(ctx context.Context, id int, opts *linodego.VolumeAtt
 // DetachVolume detaches the volume from its instance.
 func (f *API) DetachVolume(ctx context.Context, id int) error {
 	return withFaultError(ctx, f, DetachVolume, &id, func() error {
-		f.Lock()
-		defer f.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
 
 		volume, ok := f.volumes[id]
 		if !ok {
 			return errNotFound
 		}
+		if volume.LinodeID == nil {
+			return nil
+		}
 
 		volume.LinodeID = nil
+		volume.LinodeLabel = ""
+		volume.IOReady = false
+		now := time.Now()
+		volume.Updated = &now
+		detachConfigsLocked(f, id)
 
 		f.volumes[id] = cloneVolume(volume)
 
@@ -411,9 +534,7 @@ func (f *API) WaitForVolumeStatus(ctx context.Context, id int, status linodego.V
 }
 
 // poll runs check on each tick until check reports done, returns an error, or ctx is canceled.
-//
-//nolint:ireturn // false positive: returning a generic concrete type, not an interface
-func poll[T any](ctx context.Context, check func(context.Context) (T, bool, error), timeoutErr func() error) (T, error) {
+func poll(ctx context.Context, check func(context.Context) (*linodego.Volume, bool, error), timeoutErr func() error) (*linodego.Volume, error) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
@@ -429,8 +550,7 @@ func poll[T any](ctx context.Context, check func(context.Context) (T, bool, erro
 				return result, nil
 			}
 		case <-ctx.Done():
-			var zero T
-			return zero, timeoutErr()
+			return nil, timeoutErr()
 		}
 	}
 }
@@ -438,8 +558,8 @@ func poll[T any](ctx context.Context, check func(context.Context) (T, bool, erro
 // DeleteVolume deletes the stored volume.
 func (f *API) DeleteVolume(ctx context.Context, id int) error {
 	return withFaultError(ctx, f, DeleteVolume, &id, func() error {
-		f.Lock()
-		defer f.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
 
 		volume, ok := f.volumes[id]
 		if !ok {
@@ -448,6 +568,12 @@ func (f *API) DeleteVolume(ctx context.Context, id int) error {
 
 		if volume.LinodeID != nil {
 			return &linodego.Error{Code: http.StatusBadRequest, Message: "volume must be detached before deletion"}
+		}
+		if volume.Status == linodego.VolumeStatus("key_rotating") {
+			return invalidVolume("volume encryption key is rotating")
+		}
+		if volumeIsLocked(volume) {
+			return invalidVolume("volume is locked")
 		}
 
 		delete(f.volumes, id)
@@ -459,8 +585,8 @@ func (f *API) DeleteVolume(ctx context.Context, id int) error {
 // ResizeVolume resizes the stored volume.
 func (f *API) ResizeVolume(ctx context.Context, id int, opts linodego.VolumeResizeOptions) error {
 	return withFaultError(ctx, f, ResizeVolume, &id, func() error {
-		f.Lock()
-		defer f.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
 
 		volume, ok := f.volumes[id]
 		if !ok {
@@ -470,13 +596,21 @@ func (f *API) ResizeVolume(ctx context.Context, id int, opts linodego.VolumeResi
 		if opts.Size <= volume.Size {
 			return &linodego.Error{Code: http.StatusBadRequest, Message: "volume size can only be increased"}
 		}
+		if opts.Size > maxVolumeSize {
+			return invalidVolume("volume size exceeds maximum")
+		}
+		if volume.Status != linodego.VolumeActive {
+			return volumeStateError("resize")
+		}
 
 		volume.Size = opts.Size
+		volume.Status = linodego.VolumeStatus("resizing")
 
 		now := time.Now()
 		volume.Updated = &now
 
 		f.volumes[id] = volume
+		finishVolumeTransition(f, id, volume.Status)
 
 		return nil
 	})

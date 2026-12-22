@@ -18,18 +18,62 @@ func TestAttachVolumeValidation(t *testing.T) {
 		alreadyAttached bool
 		code            int
 	}{
-		{"nil options", func(int) *linodego.VolumeAttachOptions { return nil }, false, false, http.StatusBadRequest},
-		{"missing instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, false, false, http.StatusBadRequest},
-		{"zero instance", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{} }, false, false, http.StatusBadRequest},
-		{"missing instance and volume", func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} }, true, false, http.StatusBadRequest},
-		{"missing volume", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, true, false, http.StatusNotFound},
-		{"already attached", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, false, true, http.StatusBadRequest},
-		{"valid instance", func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} }, false, false, http.StatusOK},
+		{
+			"nil options",
+			func(int) *linodego.VolumeAttachOptions { return nil },
+			false,
+			false,
+			http.StatusBadRequest,
+		},
+		{
+			"missing instance",
+			func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} },
+			false,
+			false,
+			http.StatusBadRequest,
+		},
+		{
+			"zero instance",
+			func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{} },
+			false,
+			false,
+			http.StatusBadRequest,
+		},
+		{
+			"missing instance and volume",
+			func(int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: 999} },
+			true,
+			false,
+			http.StatusBadRequest,
+		},
+		{
+			"missing volume",
+			func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} },
+			true,
+			false,
+			http.StatusNotFound,
+		},
+		{
+			"already attached",
+			func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} },
+			false,
+			true,
+			http.StatusBadRequest,
+		},
+		{
+			"valid instance",
+			func(id int) *linodego.VolumeAttachOptions { return &linodego.VolumeAttachOptions{LinodeID: id} },
+			false,
+			false,
+			http.StatusOK,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api := NewAPI()
 			instance, err := api.Inject(linodego.Instance{})
+			require.NoError(t, err)
+			_, err = api.Inject(linodego.InstanceConfig{}, WithInstance(instance.ID))
 			require.NoError(t, err)
 			vol := linodego.Volume{Label: "original", Tags: []string{"tag"}}
 			if tc.alreadyAttached {
@@ -68,7 +112,11 @@ func TestDeleteVolumeRequiresDetach(t *testing.T) {
 	api := NewAPI()
 	instance, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	volume, err := api.Inject(linodego.Volume{Label: "attached", LinodeID: &instance.ID, Tags: []string{"tag"}})
+	volume, err := api.Inject(linodego.Volume{
+		Label:    "attached",
+		LinodeID: &instance.ID,
+		Tags:     []string{"tag"},
+	})
 	require.NoError(t, err)
 	err = api.DeleteVolume(t.Context(), volume.ID)
 	var apiErr *linodego.Error
@@ -100,12 +148,37 @@ func TestResizeVolumeRequiresIncrease(t *testing.T) {
 		size    int
 		success bool
 	}{
-		{"negative", -1, false}, {"zero", 0, false}, {"smaller", 9, false}, {"equal", 10, false}, {"larger", 11, true},
+		{
+			"negative",
+			-1,
+			false,
+		}, {
+			"zero",
+			0,
+			false,
+		}, {
+			"smaller",
+			9,
+			false,
+		}, {
+			"equal",
+			10,
+			false,
+		}, {
+			"larger",
+			11,
+			true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api := NewAPI()
-			volume, err := api.Inject(linodego.Volume{Size: 10, Label: "original", Tags: []string{"tag"}})
+			volume, err := api.Inject(linodego.Volume{
+				Size:   10,
+				Label:  "original",
+				Tags:   []string{"tag"},
+				Status: linodego.VolumeActive,
+			})
 			require.NoError(t, err)
 			err = api.ResizeVolume(t.Context(), volume.ID, linodego.VolumeResizeOptions{Size: tc.size})
 			if tc.success {

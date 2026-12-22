@@ -2,7 +2,7 @@
 
 `fakelinode` is an in-memory implementation of a subset of the linodego v3 client interface for tests. It is currently only used to test a subset of operations around volumes.
 
-All list methods support pagination in ID order: a positive page selects one page, while an unspecified page returns all results. The default page size is 100, with a maximum of 500. They update pagination metadata in the supplied options. A nonempty filter returns an error because filtering is not implemented.
+All list methods support pagination in ID order: a positive page selects one page, while an unspecified page returns all results. The default page size is 100; explicitly supplied page sizes must be between 25 and 500. They update pagination metadata in the supplied options. JSON filters support comparisons, logical operators, and ordering.
 
 ## Helper methods
 
@@ -24,17 +24,9 @@ Resource inputs and returned objects do not share nested state with the fake. Ca
 
 The adapter has no authentication and is intended for local tests only. State is shared by clients and reset when the process restarts. It seeds one region with Linodes and Block Storage Encryption capabilities; discover its fake-allocated ID through the region list endpoint. Handler operations that use multiple fake calls are not atomic: concurrent callers can observe intermediate states, and a failure can leave earlier steps committed. Faults after a fake operation's commit can likewise leave that operation committed even when the handler returns an error.
 
-Supported v4 endpoints are region list and get; instance create, get, and delete;
-instance configuration create; and volume create, list, get, update, resize,
-attach, and delete. Instance and configuration support is limited to the fields
-needed for volume attachment; config IDs are unique across instances, and
-attachment checks that a supplied config exists but not that it belongs to the target instance. Attachment does not update configuration devices.
-Deleting an instance detaches its volumes. List pagination is supported, but
-filtering is not. Unsupported endpoints return an error and are never forwarded
-to the real API. The fake creates volumes immediately active; it does not model
-all API defaults, validation, or asynchronous behavior. In particular, a volume
-created with no size retains size zero. The SDK's volume wait methods poll the
-volume get endpoint; there are no separate wait endpoints.
+Supported v4 endpoints include region list and get; instance create, list, get, and delete; instance configuration create; instance disk and volume lists; and volume create, list, get, update, resize, clone, attach, detach, and delete. Unsupported endpoints return an error and are never forwarded to the real API. Event pollers are not implemented.
+
+The fake validates volume sizes, labels, state transitions, attachment regions, configuration ownership, persistence, and attachment limits. It updates attachment metadata and configuration devices. Creation, cloning, resizing, and attachment complete asynchronously after a short simulated delay. When no configuration is specified, the fake selects the lowest-ID configuration; it does not track the last booted configuration. The SDK's volume wait methods poll the volume get endpoint.
 
 ## Upstream integration
 
@@ -45,8 +37,7 @@ LINODEGO_PATH=/path/to/linodego \
   ./testing/fakes/fakelinode/integration/run.sh
 ```
 
-Pass a Go test name pattern to select
-different tests:
+Pass a Go test name pattern to select different tests:
 
 ```sh
 LINODEGO_PATH=/path/to/linodego \

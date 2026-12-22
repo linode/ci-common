@@ -17,7 +17,12 @@ func TestInstanceInputAndMutationIsolation(t *testing.T) {
 	input.ID = 0
 	input.Alerts.SystemAlerts = []int{1}
 	input.Alerts.UserAlerts = []int{2}
-	input.IPv4 = []net.IP{{1, 2, 3, 4}}
+	input.IPv4 = []net.IP{{
+		1,
+		2,
+		3,
+		4,
+	}}
 	instance, err := api.Inject(input)
 	require.NoError(t, err)
 	created := *instance.Created
@@ -94,9 +99,21 @@ func TestChildAndRegionIsolation(t *testing.T) {
 		now := time.Unix(100, 0)
 		nat := "192.0.2.1"
 		input := linodego.InstanceConfig{
-			Created: &now, InitRD: new(7), Helpers: &linodego.InstanceConfigHelpers{Distro: true},
-			Devices:    &linodego.InstanceConfigDeviceMap{SDA: &linodego.InstanceConfigDevice{DiskID: 1}, SDBL: &linodego.InstanceConfigDevice{DiskID: 2}},
-			Interfaces: []linodego.InstanceConfigInterface{{VPCID: new(3), SubnetID: new(4), IPv4: &linodego.VPCIPv4{NAT1To1: &nat}, IPv6: &linodego.InstanceConfigInterfaceIPv6{SLAAC: []linodego.InstanceConfigInterfaceIPv6SLAAC{{Address: "a"}}, Ranges: []linodego.InstanceConfigInterfaceIPv6Range{{Range: "b"}}, IsPublic: new(true)}, IPRanges: []string{"c"}}},
+			Created: &now,
+			InitRD:  new(7),
+			Helpers: &linodego.InstanceConfigHelpers{Distro: true},
+			Devices: &linodego.InstanceConfigDeviceMap{SDA: &linodego.InstanceConfigDevice{DiskID: 1}, SDBL: &linodego.InstanceConfigDevice{DiskID: 2}},
+			Interfaces: []linodego.InstanceConfigInterface{{
+				VPCID:    new(3),
+				SubnetID: new(4),
+				IPv4:     &linodego.VPCIPv4{NAT1To1: &nat},
+				IPv6: &linodego.InstanceConfigInterfaceIPv6{
+					SLAAC:    []linodego.InstanceConfigInterfaceIPv6SLAAC{{Address: "a"}},
+					Ranges:   []linodego.InstanceConfigInterfaceIPv6Range{{Range: "b"}},
+					IsPublic: new(true),
+				},
+				IPRanges: []string{"c"},
+			}},
 		}
 		config, err := api.Inject(input, WithInstance(instance.ID))
 		require.NoError(t, err)
@@ -142,7 +159,11 @@ func TestChildAndRegionIsolation(t *testing.T) {
 
 		api := NewAPI()
 
-		regionInput := linodego.Region{Capabilities: []string{"cap"}, Monitors: linodego.RegionMonitors{Alerts: []string{"alert"}, Metrics: []string{"metric"}}, PlacementGroupLimits: &linodego.RegionPlacementGroupLimits{MaximumPGsPerCustomer: 1}}
+		regionInput := linodego.Region{
+			Capabilities:         []string{"cap"},
+			Monitors:             linodego.RegionMonitors{Alerts: []string{"alert"}, Metrics: []string{"metric"}},
+			PlacementGroupLimits: &linodego.RegionPlacementGroupLimits{MaximumPGsPerCustomer: 1},
+		}
 		region, err := api.Inject(regionInput)
 		require.NoError(t, err)
 		regionInput.Capabilities[0] = "changed"
@@ -167,7 +188,7 @@ func TestTimestampsFollowLockAcquisition(t *testing.T) {
 	instance, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
 	created := *instance.Created
-	api.Lock()
+	api.mu.Lock()
 	started := make(chan struct{})
 	result := make(chan *linodego.Instance, 1)
 	errs := make(chan error, 1)
@@ -179,24 +200,24 @@ func TestTimestampsFollowLockAcquisition(t *testing.T) {
 	}()
 	<-started
 	barrier := time.Now()
-	api.Unlock()
+	api.mu.Unlock()
 	value := <-result
 	require.NoError(t, <-errs)
 	require.Equal(t, created, *value.Created)
 	require.False(t, value.Updated.Before(barrier))
 
-	api.Lock()
+	api.mu.Lock()
 	started = make(chan struct{})
 	volumes := make(chan *linodego.Volume, 1)
 	go func() {
 		close(started)
-		volume, err := api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{})
+		volume, err := createVolumeForTest(t.Context(), api, linodego.VolumeCreateOptions{})
 		volumes <- volume
 		errs <- err
 	}()
 	<-started
 	barrier = time.Now()
-	api.Unlock()
+	api.mu.Unlock()
 	volume := <-volumes
 	require.NoError(t, <-errs)
 	require.False(t, volume.Created.Before(barrier))

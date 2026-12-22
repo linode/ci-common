@@ -11,7 +11,14 @@ func TestCloneVolumeConcurrentSourceChanges(t *testing.T) {
 	t.Parallel()
 
 	api := NewAPI()
-	source, err := api.Inject(linodego.Volume{Region: "one", Size: 1, Tags: []string{"one"}, Encryption: "enabled", LinodeID: new(99)})
+	source, err := api.Inject(linodego.Volume{
+		Status:     linodego.VolumeActive,
+		Region:     "one",
+		Size:       1,
+		Tags:       []string{"one"},
+		Encryption: "enabled",
+		LinodeID:   new(99),
+	})
 	require.NoError(t, err)
 	const count = 200
 	start := make(chan struct{})
@@ -65,7 +72,11 @@ func TestCloneVolumeConcurrentDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty)
 	for range 100 {
-		source, err := api.CreateVolume(t.Context(), linodego.VolumeCreateOptions{Size: 20, Region: "region", Tags: []string{"tag"}})
+		source, err := createVolumeForTest(t.Context(), api, linodego.VolumeCreateOptions{
+			Size:   20,
+			Region: "region",
+			Tags:   []string{"tag"},
+		})
 		require.NoError(t, err)
 		start := make(chan struct{})
 		type result struct {
@@ -75,7 +86,7 @@ func TestCloneVolumeConcurrentDeletion(t *testing.T) {
 		results := make(chan result, 1)
 		go func() {
 			<-start
-			volume, err := api.CloneVolume(t.Context(), source.ID, linodego.VolumeCloneOptions{})
+			volume, err := api.CloneVolume(t.Context(), source.ID, linodego.VolumeCloneOptions{Label: "clone"})
 			results <- result{volume, err}
 		}()
 		close(start)
@@ -88,7 +99,7 @@ func TestCloneVolumeConcurrentDeletion(t *testing.T) {
 		stored, err := api.GetVolume(t.Context(), r.volume.ID)
 		require.NoError(t, err)
 		require.Equal(t, 20, stored.Size)
-		require.Equal(t, "region", stored.Region)
+		require.Equal(t, source.Region, stored.Region)
 		require.Equal(t, []string{"tag"}, stored.Tags)
 		require.Nil(t, stored.LinodeID)
 	}

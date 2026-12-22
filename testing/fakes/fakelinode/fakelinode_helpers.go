@@ -18,8 +18,8 @@ type InjectableResource interface {
 // IDs must be positive, or nonempty for regions. Other fields are ignored.
 // A missing resource returns a Linode API not-found error.
 func (f *API) Get[T InjectableResource](resource T) (*T, error) {
-	f.RLock()
-	defer f.RUnlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	var result any
 	var err error
 	switch value := any(resource).(type) {
@@ -75,8 +75,8 @@ func (f *API) Mutate[T MutableResource](id int, mut func(*T)) (*T, error) {
 	if mut == nil {
 		return nil, fmt.Errorf("mutation callback must not be nil")
 	}
-	f.Lock()
-	defer f.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	now := time.Now()
 	var result any
 	switch callback := any(mut).(type) {
@@ -179,8 +179,8 @@ func (f *API) Inject[T InjectableResource](resource T, options ...InjectOption) 
 		return nil, err
 	}
 
-	f.Lock()
-	defer f.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	now := time.Now()
 	var result any
 	switch value := any(resource).(type) {
@@ -271,8 +271,8 @@ func parseInjectOptions(resource any, options []InjectOption) (injectOptions, er
 
 // Remove removes an existing resource. Fault rules are unchanged.
 func (f *API) Remove[T InjectableResource](resource T) error {
-	f.Lock()
-	defer f.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	switch value := any(resource).(type) {
 	case linodego.Instance:
 		if _, ok := f.instances[value.ID]; !ok {
