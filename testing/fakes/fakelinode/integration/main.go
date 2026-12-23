@@ -258,7 +258,12 @@ func handleRegions(api *fakelinode.API, regionID string, writer http.ResponseWri
 		writeError(writer, err)
 		return
 	}
-	writePage(writer, page, pageSize, []linodego.Region{*region})
+	regions, err := fakelinode.FilterRegions([]linodego.Region{*region}, request.Header.Get("X-Filter"))
+	if err != nil {
+		writeError(writer, err)
+		return
+	}
+	writePage(writer, page, pageSize, regions)
 }
 
 func handleRegion(api *fakelinode.API, writer http.ResponseWriter, request *http.Request) {

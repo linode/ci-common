@@ -553,3 +553,12 @@ func TestClientDeleteAttachedVolume(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.Code)
 }
+
+func TestInvalidFilterOnEmptyVolumeList(t *testing.T) {
+	t.Parallel()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v4/volumes", http.NoBody)
+	request.Header.Set("X-Filter", `{"label":"not-present","size":{"+bogus":10}}`)
+	response := httptest.NewRecorder()
+	newHandler(fakelinode.NewAPI(), "").ServeHTTP(response, request)
+	require.Equal(t, http.StatusBadRequest, response.Code)
+}

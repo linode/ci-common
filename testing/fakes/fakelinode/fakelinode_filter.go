@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
+
+	"github.com/linode/linodego/v3"
 )
 
 func compareResourceFields[T any](left, right T, field string) int {
@@ -27,6 +30,12 @@ func compareResourceFields[T any](left, right T, field string) int {
 	return cmp.Compare(fmt.Sprint(leftValue), fmt.Sprint(rightValue))
 }
 
+// FilterRegions applies the fake's list filtering rules to regions.
+func FilterRegions(regions []linodego.Region, filter string) ([]linodego.Region, error) {
+	filtered, _, _, err := filterResources(regions, filter)
+	return filtered, err
+}
+
 // filterResources applies the API's JSON filtering and ordering to a snapshot.
 func filterResources[T any](resources []T, raw string) (result []T, orderBy string, descending bool, err error) {
 	if raw == "" {
@@ -35,6 +44,13 @@ func filterResources[T any](resources []T, raw string) (result []T, orderBy stri
 	var filter map[string]any
 	if err := json.Unmarshal([]byte(raw), &filter); err != nil || filter == nil {
 		return nil, "", false, invalidVolume("invalid filter")
+	}
+	schema, err := filterSchema[T]()
+	if err != nil {
+		return nil, "", false, err
+	}
+	if err := validateFilter(schema, filter); err != nil {
+		return nil, "", false, err
 	}
 	orderBy, descending, err = filterOrder(filter)
 	if err != nil {
@@ -59,6 +75,136 @@ func filterResources[T any](resources []T, raw string) (result []T, orderBy stri
 		}
 	}
 	return result, orderBy, descending, nil
+}
+
+// validateFilter checks every branch before matching any resources.
+func validateFilter(schema, filter map[string]any) error {
+	orderBy, _, err := filterOrder(filter)
+	if err != nil {
+		return err
+	}
+	if orderBy != "" {
+		if _, ok := filterField(schema, orderBy); !ok {
+			return invalidVolume("unknown sort field")
+		}
+	}
+	for key, expected := range filter {
+		switch key {
+		case "+order", "+order_by":
+			continue
+		case "+and", "+or":
+			if err := validateFilterConditions(schema, expected); err != nil {
+				return err
+			}
+		default:
+			if err := validateFilterField(schema, key, expected); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateFilterConditions(schema map[string]any, expected any) error {
+	conditions, ok := expected.([]any)
+	if !ok {
+		return invalidVolume("invalid filter conditions")
+	}
+	for _, condition := range conditions {
+		nested, ok := condition.(map[string]any)
+		if !ok {
+			return invalidVolume("invalid filter condition")
+		}
+		if err := validateFilter(schema, nested); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateFilterField(schema map[string]any, field string, expected any) error {
+	fieldType, ok := filterField(schema, field)
+	if !ok {
+		return invalidVolume("unknown filter field")
+	}
+	ops, ok := expected.(map[string]any)
+	if !ok {
+		return nil
+	}
+	for op, value := range ops {
+		if err := validateFilterOperator(fieldType, op, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateFilterOperator(fieldValue any, op string, expected any) error {
+	switch op {
+	case "+eq", "+neq":
+		return nil
+	case "+contains":
+		if _, ok := fieldValue.([]any); ok {
+			return nil
+		}
+		_, fieldOK := fieldValue.(string)
+		_, operandOK := expected.(string)
+		if !fieldOK || !operandOK {
+			return invalidVolume("invalid contains filter")
+		}
+		return nil
+	case "+gt", "+gte", "+lt", "+lte":
+		_, fieldOK := fieldValue.(float64)
+		_, operandOK := expected.(float64)
+		if !fieldOK || !operandOK {
+			return invalidVolume("invalid numeric filter")
+		}
+		return nil
+	default:
+		return invalidVolume("unsupported filter operator")
+	}
+}
+
+// filterSchema provides non-nil nested values so validation does not depend on stored resources.
+func filterSchema[T any]() (map[string]any, error) {
+	var value T
+	var sample any = value
+	switch any(value).(type) {
+	case linodego.Volume:
+		sample = linodego.Volume{LinodeID: new(int), Tags: []string{}, Locks: []linodego.LockType{}}
+	case linodego.Instance:
+		backups := &linodego.InstanceBackup{Available: true, Enabled: true}
+		backups.Schedule.Day = "day"
+		backups.Schedule.Window = "window"
+		sample = linodego.Instance{
+			Alerts:         &linodego.InstanceAlert{SystemAlerts: []int{0}, UserAlerts: []int{0}},
+			Backups:        backups,
+			IPv4:           []net.IP{},
+			Specs:          &linodego.InstanceSpec{},
+			PlacementGroup: &linodego.InstancePlacementGroup{MigratingTo: new(int)},
+			Tags:           []string{},
+			Capabilities:   []string{},
+			Locks:          []linodego.LockType{},
+		}
+	case linodego.Region:
+		sample = linodego.Region{
+			Capabilities: []string{},
+			Monitors: linodego.RegionMonitors{
+				Alerts:  []string{},
+				Metrics: []string{},
+			},
+			PlacementGroupLimits: &linodego.RegionPlacementGroupLimits{},
+		}
+	}
+	data, err := json.Marshal(sample)
+	if err != nil {
+		return nil, err
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(data, &schema); err != nil {
+		return nil, err
+	}
+	return schema, nil
 }
 
 func filterOrder(filter map[string]any) (orderBy string, descending bool, err error) {
@@ -167,8 +313,12 @@ func compareFilter(actual, expected any, operator string) (bool, error) {
 	case "+eq":
 		return equalFilterValues(actual, expected), nil
 	case "+neq":
-		return !equalFilterValues(actual, expected), nil
+		matched, err := compareFilter(actual, expected, "+eq")
+		return !matched, err
 	case "+contains":
+		if actual == nil {
+			return false, nil
+		}
 		value, ok := actual.(string)
 		needle, valid := expected.(string)
 		if !ok || !valid {

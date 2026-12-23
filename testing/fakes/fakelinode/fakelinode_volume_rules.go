@@ -141,12 +141,18 @@ func configSlots(devices *linodego.InstanceConfigDeviceMap) []**linodego.Instanc
 func attachConfigLocked(api *API, configID, volumeID, instanceID int) error {
 	const maxConfigVolumes = 64
 	const mibPerGiB = 1024
+	if instanceID == 0 {
+		return nil
+	}
 	maxAttached := 8
 	if spec := api.instances[instanceID].Specs; spec != nil {
 		maxAttached = max(maxAttached, min(maxConfigVolumes, spec.Memory/mibPerGiB))
 	}
+	if err := validateInstanceVolumeLimitLocked(api, instanceID, volumeID, maxAttached); err != nil {
+		return err
+	}
 	if configID == 0 {
-		return validateInstanceVolumeLimitLocked(api, instanceID, volumeID, maxAttached)
+		return nil
 	}
 
 	config := cloneConfig(api.configs[configID])
