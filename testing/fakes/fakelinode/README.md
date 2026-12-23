@@ -2,6 +2,8 @@
 
 `fakelinode` is an in-memory implementation of a subset of the linodego v3 client interface for tests. It is currently only used to test a subset of operations around volumes.
 
+## List methods
+
 All list methods support pagination in ID order: a positive page selects one page, while an unspecified page returns all results. The default page size is 100; explicitly supplied page sizes must be between 25 and 500. They update pagination metadata in the supplied options. JSON filters support equality and `+neq` on top-level scalar fields, and equality, `+neq`, and `+contains` for array membership. Multiple fields are combined with AND. Explicit `+eq` is also supported. Unsupported fields, operators, nested field paths, logical groups, numeric ranges, and custom ordering return a bad-request error, including when the result set is empty. Filtering is applied before pagination.
 
 Supported filter fields are:
