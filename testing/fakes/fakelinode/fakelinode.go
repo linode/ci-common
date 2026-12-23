@@ -76,7 +76,6 @@ func (f *API) ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]
 
 // ListVolumes returns deep clones ordered by ID. Like linodego, it returns a
 // single page when options specify a positive page, or all pages otherwise.
-// Filtering is not supported.
 func (f *API) ListVolumes(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Volume, error) {
 	return withFault(ctx, f, ListVolumes, nil, nil, func() ([]linodego.Volume, error) {
 		f.mu.RLock()
@@ -137,28 +136,13 @@ func paginate[T any](resources []T, opts *linodego.ListOptions, compare func(T, 
 		return nil, err
 	}
 
-	var orderBy string
-	var descending bool
 	if opts != nil {
-		var err error
-		resources, orderBy, descending, err = filterResources(resources, opts.Filter)
+		resources, err = filterResources(resources, opts.Filter)
 		if err != nil {
 			return nil, err
 		}
 	}
-	slices.SortFunc(resources, func(left, right T) int {
-		order := compare(left, right)
-		if orderBy != "" {
-			order = compareResourceFields(left, right, orderBy)
-			if order == 0 {
-				order = compare(left, right)
-			}
-		}
-		if descending {
-			return -order
-		}
-		return order
-	})
+	slices.SortFunc(resources, compare)
 	pages := (len(resources) + pageSize - 1) / pageSize
 	if opts != nil {
 		if opts.PageOptions == nil {

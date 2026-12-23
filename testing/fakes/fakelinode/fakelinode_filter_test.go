@@ -20,14 +20,22 @@ func TestListVolumesRejectsInvalidFilterWithoutMatching(t *testing.T) {
 		{"unknown field after nonmatch", `{"label":"not-present","unknown":10}`},
 		{"unknown operator after nonmatch", `{"label":"not-present","size":{"+bogus":10}}`},
 		{"unknown operator after valid operator", `{"size":{"+lt":0,"+bogus":10}}`},
-		{"invalid numeric operand", `{"size":{"+gt":"large"}}`},
-		{"numeric operator on string", `{"label":{"+gt":10}}`},
+		{"unsupported numeric operator", `{"size":{"+gt":"large"}}`},
+		{"unsupported numeric operator on string", `{"label":{"+gt":10}}`},
 		{"invalid contains operand", `{"label":{"+contains":10}}`},
 		{"invalid logical value", `{"+or":{}}`},
 		{"invalid nested condition", `{"+and":[{"label":"not-present"},false]}`},
 		{"invalid nested operator", `{"+or":[{"label":"volume"},{"size":{"+bogus":10}}]}`},
 		{"invalid nested ordering", `{"+and":[{"label":"not-present"},{"+order":"sideways"}]}`},
-		{"unknown sort field", `{"+order_by":"unknown"}`},
+		{"custom sort field", `{"+order_by":"size"}`},
+		{"custom sort order", `{"+order":"desc"}`},
+		{"nested field path", `{"specs.memory":10}`},
+		{"substring operator", `{"label":{"+contains":"vol"}}`},
+		{"multiple operators", `{"size":{"+eq":10,"+neq":20}}`},
+		{"array operand", `{"label":["volume"]}`},
+		{"object operand", `{"label":{"+eq":{"nested":"volume"}}}`},
+		{"or group", `{"+or":[{"label":"volume"}]}`},
+		{"range operator", `{"size":{"+gte":10}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -48,10 +56,29 @@ func TestListVolumesRejectsInvalidFilterWithoutMatching(t *testing.T) {
 	}
 }
 
+func TestListVolumesFilterCombinesFields(t *testing.T) {
+	t.Parallel()
+	api := NewAPI()
+	for _, volume := range []linodego.Volume{
+		{Label: "match", Region: "east", Tags: []string{"ready"}},
+		{Label: "wrong-region", Region: "west", Tags: []string{"ready"}},
+		{Label: "wrong-tag", Region: "east", Tags: []string{"other"}},
+	} {
+		_, err := api.Inject(volume)
+		require.NoError(t, err)
+	}
+	volumes, err := api.ListVolumes(t.Context(), &linodego.ListOptions{
+		Filter: `{"region":{"+eq":"east"},"tags":{"+contains":"ready"}}`,
+	})
+	require.NoError(t, err)
+	require.Len(t, volumes, 1)
+	require.Equal(t, "match", volumes[0].Label)
+}
+
 func TestListVolumesValidFilterOnEmptyFake(t *testing.T) {
 	t.Parallel()
 	api := NewAPI()
-	volumes, err := api.ListVolumes(t.Context(), &linodego.ListOptions{Filter: `{"+and":[{"size":{"+gte":10}},{"label":{"+contains":"vol"}}],"+order_by":"size"}`})
+	volumes, err := api.ListVolumes(t.Context(), &linodego.ListOptions{Filter: `{"size":10,"label":{"+neq":"other"}}`})
 	require.NoError(t, err)
 	require.Empty(t, volumes)
 }

@@ -2,7 +2,14 @@
 
 `fakelinode` is an in-memory implementation of a subset of the linodego v3 client interface for tests. It is currently only used to test a subset of operations around volumes.
 
-All list methods support pagination in ID order: a positive page selects one page, while an unspecified page returns all results. The default page size is 100; explicitly supplied page sizes must be between 25 and 500. They update pagination metadata in the supplied options. JSON filters support comparisons, logical operators, and ordering.
+All list methods support pagination in ID order: a positive page selects one page, while an unspecified page returns all results. The default page size is 100; explicitly supplied page sizes must be between 25 and 500. They update pagination metadata in the supplied options. JSON filters support equality and `+neq` on top-level scalar fields, and equality, `+neq`, and `+contains` for array membership. Multiple fields are combined with AND. Explicit `+eq` is also supported. Unsupported fields, operators, nested field paths, logical groups, numeric ranges, and custom ordering return a bad-request error, including when the result set is empty. Filtering is applied before pagination.
+
+Supported filter fields are:
+
+* Volumes: `id`, `label`, `status`, `region`, `size`, `linode_id`, `filesystem_path`, `tags`, `hardware_type`, `linode_label`, `io_ready`, `encryption`, and `locks`.
+* Instances: `id`, `region`, `image`, `group`, `ipv4`, `ipv6`, `label`, `type`, `status`, `has_user_data`, `hypervisor`, `host_uuid`, `watchdog_enabled`, `tags`, `disk_encryption`, `lke_cluster_id`, `capabilities`, `interface_generation`, `maintenance_policy`, and `locks`.
+* Instance disks: `id`, `label`, `status`, `size`, `filesystem`, and `disk_encryption`.
+* Regions: `id`, `country`, `capabilities`, `status`, `label`, and `site_type`.
 
 ## Helper methods
 
