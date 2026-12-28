@@ -1,4 +1,4 @@
-package main
+package fakelinode
 
 import (
 	"bytes"
@@ -12,19 +12,17 @@ import (
 
 	"github.com/linode/linodego/v3"
 	"github.com/stretchr/testify/require"
-
-	"github.com/linode/ci-common/testing/fakes/fakelinode"
 )
 
 func TestClientVolumeLifecycle(t *testing.T) {
 	t.Parallel()
 
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 
 	seeded, err := api.Inject(linodego.Region{Status: "ok", Capabilities: []string{string(linodego.CapabilityLinodes)}})
 	require.NoError(t, err)
 
-	server := httptest.NewServer(newHandler(api, seeded.ID))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
 
 	client, err := linodego.NewClient(server.Client())
@@ -79,10 +77,10 @@ func TestClientVolumeLifecycle(t *testing.T) {
 func TestClientVolumeAttachment(t *testing.T) {
 	t.Parallel()
 
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 	region, err := api.Inject(linodego.Region{})
 	require.NoError(t, err)
-	server := httptest.NewServer(newHandler(api, region.ID))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
 	client, err := linodego.NewClient(server.Client())
 	require.NoError(t, err)
@@ -100,7 +98,7 @@ func TestClientVolumeAttachment(t *testing.T) {
 	require.NotNil(t, instance.Created)
 	require.NotNil(t, instance.Updated)
 
-	injectedConfig, err := api.Inject(linodego.InstanceConfig{Label: "injected"}, fakelinode.WithInstance(instance.ID))
+	injectedConfig, err := api.Inject(linodego.InstanceConfig{Label: "injected"}, WithInstance(instance.ID))
 	require.NoError(t, err)
 	config, err := client.CreateInstanceConfig(t.Context(), instance.ID, linodego.InstanceConfigCreateOptions{
 		Label: "config",
@@ -138,8 +136,8 @@ func TestClientVolumeAttachment(t *testing.T) {
 	})
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.Code)
-	require.NoError(t, api.InjectFault(fakelinode.FaultRule{
-		Operation:  fakelinode.AttachVolume,
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation:  AttachVolume,
 		ResourceID: &volume.ID,
 		Times:      1,
 		Err:        &linodego.Error{Code: http.StatusServiceUnavailable, Message: "injected"},
@@ -153,7 +151,7 @@ func TestClientVolumeAttachment(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, volume.LinodeID)
 
-	otherServer := httptest.NewServer(newHandler(api, ""))
+	otherServer := httptest.NewServer(api.NewHandler())
 	t.Cleanup(otherServer.Close)
 	otherClient, err := linodego.NewClient(otherServer.Client())
 	require.NoError(t, err)
@@ -195,15 +193,15 @@ func TestClientVolumeAttachment(t *testing.T) {
 func TestConcurrentInstanceCreation(t *testing.T) {
 	t.Parallel()
 
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 	_, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	server := httptest.NewServer(newHandler(api, ""))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
 	client, err := linodego.NewClient(server.Client())
 	require.NoError(t, err)
 	client.SetBaseURL(server.URL)
-	otherServer := httptest.NewServer(newHandler(api, ""))
+	otherServer := httptest.NewServer(api.NewHandler())
 	t.Cleanup(otherServer.Close)
 	otherClient, err := linodego.NewClient(otherServer.Client())
 	require.NoError(t, err)
@@ -238,14 +236,14 @@ func TestConcurrentInstanceCreation(t *testing.T) {
 func TestConcurrentConfigCreation(t *testing.T) {
 	t.Parallel()
 
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 	instance, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
-	_, err = api.Inject(linodego.InstanceConfig{Label: "injected"}, fakelinode.WithInstance(instance.ID))
+	_, err = api.Inject(linodego.InstanceConfig{Label: "injected"}, WithInstance(instance.ID))
 	require.NoError(t, err)
-	server := httptest.NewServer(newHandler(api, ""))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
-	otherServer := httptest.NewServer(newHandler(api, ""))
+	otherServer := httptest.NewServer(api.NewHandler())
 	t.Cleanup(otherServer.Close)
 	client, err := linodego.NewClient(server.Client())
 	require.NoError(t, err)
@@ -285,14 +283,14 @@ func TestConcurrentConfigCreation(t *testing.T) {
 func TestPaginationAndFaults(t *testing.T) {
 	t.Parallel()
 
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 
 	for range 51 {
 		_, err := api.Inject(linodego.Volume{})
 		require.NoError(t, err)
 	}
 
-	server := httptest.NewServer(newHandler(api, ""))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
 
 	client, err := linodego.NewClient(server.Client())
@@ -328,8 +326,8 @@ func TestPaginationAndFaults(t *testing.T) {
 	require.Len(t, fakeVolumes, 25)
 	require.Equal(t, volumes[0].ID, fakeVolumes[0].ID)
 
-	require.NoError(t, api.InjectFault(fakelinode.FaultRule{
-		Operation: fakelinode.GetVolume,
+	require.NoError(t, api.InjectFault(FaultRule{
+		Operation: GetVolume,
 		Err:       &linodego.Error{Code: http.StatusServiceUnavailable, Message: "injected"},
 	}))
 
@@ -343,7 +341,7 @@ func TestPaginationAndFaults(t *testing.T) {
 func TestInvalidRequests(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(fakelinode.NewAPI(), "")
+	handler := NewAPI().NewHandler()
 
 	for _, tc := range []struct {
 		name   string
@@ -476,18 +474,18 @@ func TestInvalidRequests(t *testing.T) {
 func TestAttachmentRejectsConfigFromOtherInstance(t *testing.T) {
 	t.Parallel()
 
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 	owner, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
 	target, err := api.Inject(linodego.Instance{Label: "target"})
 	require.NoError(t, err)
-	config, err := api.Inject(linodego.InstanceConfig{}, fakelinode.WithInstance(owner.ID))
+	config, err := api.Inject(linodego.InstanceConfig{}, WithInstance(owner.ID))
 	require.NoError(t, err)
 	volume, err := api.Inject(linodego.Volume{})
 	require.NoError(t, err)
 	body := fmt.Sprintf(`{"linode_id":%d,"config_id":%d}`, target.ID, config.ID)
 	rec := httptest.NewRecorder()
-	newHandler(api, "").ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/v4/volumes/%d/attach", volume.ID), bytes.NewBufferString(body)))
+	api.NewHandler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/v4/volumes/%d/attach", volume.ID), bytes.NewBufferString(body)))
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	stored, err := api.Get(linodego.Volume{ID: volume.ID})
 	require.NoError(t, err)
@@ -497,10 +495,10 @@ func TestAttachmentRejectsConfigFromOtherInstance(t *testing.T) {
 
 func TestClientAdditionalVolumeEndpoints(t *testing.T) {
 	t.Parallel()
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 	instance, err := api.Inject(linodego.Instance{Label: "instance"})
 	require.NoError(t, err)
-	disk, err := api.Inject(linodego.InstanceDisk{Label: "disk"}, fakelinode.WithInstance(instance.ID))
+	disk, err := api.Inject(linodego.InstanceDisk{Label: "disk"}, WithInstance(instance.ID))
 	require.NoError(t, err)
 	volume, err := api.Inject(linodego.Volume{
 		Label:    "volume",
@@ -509,7 +507,7 @@ func TestClientAdditionalVolumeEndpoints(t *testing.T) {
 		LinodeID: &instance.ID,
 	})
 	require.NoError(t, err)
-	server := httptest.NewServer(newHandler(api, ""))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
 	client, err := linodego.NewClient(server.Client())
 	require.NoError(t, err)
@@ -537,12 +535,12 @@ func TestClientAdditionalVolumeEndpoints(t *testing.T) {
 
 func TestClientDeleteAttachedVolume(t *testing.T) {
 	t.Parallel()
-	api := fakelinode.NewAPI()
+	api := NewAPI()
 	instance, err := api.Inject(linodego.Instance{})
 	require.NoError(t, err)
 	volume, err := api.Inject(linodego.Volume{LinodeID: &instance.ID})
 	require.NoError(t, err)
-	server := httptest.NewServer(newHandler(api, ""))
+	server := httptest.NewServer(api.NewHandler())
 	t.Cleanup(server.Close)
 	client, err := linodego.NewClient(server.Client())
 	require.NoError(t, err)
@@ -559,6 +557,78 @@ func TestInvalidFilterOnEmptyVolumeList(t *testing.T) {
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v4/volumes", http.NoBody)
 	request.Header.Set("X-Filter", `{"label":"not-present","size":{"+bogus":10}}`)
 	response := httptest.NewRecorder()
-	newHandler(fakelinode.NewAPI(), "").ServeHTTP(response, request)
+	NewAPI().NewHandler().ServeHTTP(response, request)
 	require.Equal(t, http.StatusBadRequest, response.Code)
+}
+
+func TestRegionListFilters(t *testing.T) {
+	t.Parallel()
+	api := NewAPI()
+	region, err := api.Inject(linodego.Region{Capabilities: []string{"Linodes", "Block Storage Encryption"}})
+	require.NoError(t, err)
+	handler := api.NewHandler()
+
+	for _, tc := range []struct {
+		name    string
+		filter  string
+		query   string
+		status  int
+		results int
+		pages   int
+		count   int
+	}{
+		{"unfiltered", "", "", http.StatusOK, 1, 1, 1},
+		{"matching id", fmt.Sprintf(`{"id":%q}`, region.ID), "", http.StatusOK, 1, 1, 1},
+		{"different id", `{"id":"other"}`, "", http.StatusOK, 0, 0, 0},
+		{"matching capability", `{"capabilities":{"+contains":"Linodes"}}`, "", http.StatusOK, 1, 1, 1},
+		{"missing capability", `{"capabilities":{"+contains":"Unavailable"}}`, "", http.StatusOK, 0, 0, 0},
+		{"excluded capability", `{"capabilities":{"+neq":"Linodes"}}`, "", http.StatusOK, 0, 0, 0},
+		{"matching filter second page", fmt.Sprintf(`{"id":%q}`, region.ID), "?page=2&page_size=25", http.StatusOK, 1, 1, 0},
+		{"nonmatching filter second page", `{"id":"other"}`, "?page=2&page_size=25", http.StatusOK, 0, 0, 0},
+		{"invalid JSON", `{`, "", http.StatusBadRequest, 0, 0, 0},
+		{"invalid field", `{"unknown":"value"}`, "", http.StatusBadRequest, 0, 0, 0},
+		{"invalid operator after nonmatch", `{"id":"other","capabilities":{"+bogus":"Linodes"}}`, "", http.StatusBadRequest, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v4/regions"+tc.query, http.NoBody)
+			request.Header.Set("X-Filter", tc.filter)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			require.Equal(t, tc.status, response.Code)
+			if tc.status != http.StatusOK {
+				return
+			}
+			var page struct {
+				Data    []linodego.Region `json:"data"`
+				Page    int               `json:"page"`
+				Pages   int               `json:"pages"`
+				Results int               `json:"results"`
+			}
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &page))
+			require.Equal(t, tc.results, page.Results)
+			require.Equal(t, tc.pages, page.Pages)
+			require.Len(t, page.Data, tc.count)
+			if tc.count > 0 {
+				require.Equal(t, region.ID, page.Data[0].ID)
+			}
+		})
+	}
+}
+
+func TestRegionListFilterWithNoCapabilities(t *testing.T) {
+	t.Parallel()
+	api := NewAPI()
+	_, err := api.Inject(linodego.Region{})
+	require.NoError(t, err)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v4/regions", http.NoBody)
+	request.Header.Set("X-Filter", `{"capabilities":{"+contains":"Linodes"}}`)
+	response := httptest.NewRecorder()
+	api.NewHandler().ServeHTTP(response, request)
+	require.Equal(t, http.StatusOK, response.Code)
+	var page struct {
+		Data []linodego.Region `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &page))
+	require.Empty(t, page.Data)
 }
