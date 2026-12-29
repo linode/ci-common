@@ -397,3 +397,66 @@ func TestInjectInstanceOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveInstanceDetachesVolumes(t *testing.T) {
+	t.Parallel()
+
+	api := fakelinode.NewAPI()
+	region, err := api.Inject(linodego.Region{})
+	require.NoError(t, err)
+	instance, err := api.Inject(linodego.Instance{Label: "original", Region: region.ID})
+	require.NoError(t, err)
+	other, err := api.Inject(linodego.Instance{Label: "other", Region: region.ID})
+	require.NoError(t, err)
+	volume, err := api.Inject(linodego.Volume{
+		Label:       "volume",
+		Region:      region.ID,
+		LinodeID:    &instance.ID,
+		LinodeLabel: instance.Label,
+		IOReady:     true,
+	})
+	require.NoError(t, err)
+	second, err := api.Inject(linodego.Volume{LinodeID: &instance.ID})
+	require.NoError(t, err)
+	unrelated, err := api.Inject(linodego.Volume{LinodeID: &other.ID})
+	require.NoError(t, err)
+	config, err := api.Inject(linodego.InstanceConfig{}, fakelinode.WithInstance(instance.ID))
+	require.NoError(t, err)
+	disk, err := api.Inject(linodego.InstanceDisk{}, fakelinode.WithInstance(instance.ID))
+	require.NoError(t, err)
+	otherConfig, err := api.Inject(linodego.InstanceConfig{
+		Devices: &linodego.InstanceConfigDeviceMap{
+			SDA: &linodego.InstanceConfigDevice{VolumeID: volume.ID},
+			SDB: &linodego.InstanceConfigDevice{VolumeID: unrelated.ID},
+		},
+	}, fakelinode.WithInstance(other.ID))
+	require.NoError(t, err)
+
+	require.NoError(t, api.Remove(linodego.Instance{ID: instance.ID}))
+	for _, id := range []int{volume.ID, second.ID} {
+		detached, getErr := api.GetVolume(t.Context(), id)
+		require.NoError(t, getErr)
+		require.Nil(t, detached.LinodeID)
+		require.Empty(t, detached.LinodeLabel)
+		require.False(t, detached.IOReady)
+		require.NotNil(t, detached.Updated)
+	}
+	storedConfig, err := api.Get(linodego.InstanceConfig{ID: otherConfig.ID})
+	require.NoError(t, err)
+	require.Nil(t, storedConfig.Devices.SDA)
+	require.Equal(t, unrelated.ID, storedConfig.Devices.SDB.VolumeID)
+	stillAttached, err := api.GetVolume(t.Context(), unrelated.ID)
+	require.NoError(t, err)
+	require.Equal(t, other.ID, *stillAttached.LinodeID)
+	_, err = api.Get(linodego.InstanceConfig{ID: config.ID})
+	require.Error(t, err)
+	_, err = api.Get(linodego.InstanceDisk{ID: disk.ID})
+	require.Error(t, err)
+
+	reattached, err := api.AttachVolume(t.Context(), volume.ID, &linodego.VolumeAttachOptions{
+		LinodeID: other.ID,
+		ConfigID: otherConfig.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, other.ID, *reattached.LinodeID)
+}

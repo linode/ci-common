@@ -456,15 +456,7 @@ func (f *API) DetachVolume(ctx context.Context, id int) error {
 			return nil
 		}
 
-		volume.LinodeID = nil
-		volume.LinodeLabel = ""
-		volume.IOReady = false
-		now := time.Now()
-		volume.Updated = &now
-		detachConfigsLocked(f, id)
-
-		f.volumes[id] = cloneVolume(volume)
-
+		detachVolumeLocked(f, volume)
 		return nil
 	})
 }

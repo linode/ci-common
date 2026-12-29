@@ -275,22 +275,7 @@ func (f *API) Remove[T InjectableResource](resource T) error {
 	defer f.mu.Unlock()
 	switch value := any(resource).(type) {
 	case linodego.Instance:
-		if _, ok := f.instances[value.ID]; !ok {
-			return errNotFound
-		}
-		for id, parent := range f.diskInstances {
-			if parent == value.ID {
-				delete(f.disks, id)
-				delete(f.diskInstances, id)
-			}
-		}
-		for id, parent := range f.configInstances {
-			if parent == value.ID {
-				delete(f.configs, id)
-				delete(f.configInstances, id)
-			}
-		}
-		delete(f.instances, value.ID)
+		return removeInstanceLocked(f, value.ID)
 	case linodego.InstanceDisk:
 		if _, ok := f.disks[value.ID]; !ok {
 			return errNotFound
@@ -314,5 +299,30 @@ func (f *API) Remove[T InjectableResource](resource T) error {
 		}
 		delete(f.regions, value.ID)
 	}
+	return nil
+}
+
+func removeInstanceLocked(api *API, id int) error {
+	if _, ok := api.instances[id]; !ok {
+		return errNotFound
+	}
+	for _, volume := range api.volumes {
+		if volume.LinodeID != nil && *volume.LinodeID == id {
+			detachVolumeLocked(api, volume)
+		}
+	}
+	for diskID, parent := range api.diskInstances {
+		if parent == id {
+			delete(api.disks, diskID)
+			delete(api.diskInstances, diskID)
+		}
+	}
+	for configID, parent := range api.configInstances {
+		if parent == id {
+			delete(api.configs, configID)
+			delete(api.configInstances, configID)
+		}
+	}
+	delete(api.instances, id)
 	return nil
 }

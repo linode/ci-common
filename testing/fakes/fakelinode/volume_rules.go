@@ -193,6 +193,16 @@ func validateInstanceVolumeLimitLocked(api *API, instanceID, volumeID, maxAttach
 	return nil
 }
 
+func detachVolumeLocked(api *API, volume linodego.Volume) {
+	volume.LinodeID = nil
+	volume.LinodeLabel = ""
+	volume.IOReady = false
+	now := time.Now()
+	volume.Updated = &now
+	detachConfigsLocked(api, volume.ID)
+	api.volumes[volume.ID] = cloneVolume(volume)
+}
+
 func detachConfigsLocked(api *API, volumeID int) {
 	for id, config := range api.configs {
 		if config.Devices == nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -631,4 +632,65 @@ func TestRegionListFilterWithNoCapabilities(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &page))
 	require.Empty(t, page.Data)
+}
+
+func TestRegionListPaginationUsesIDOrder(t *testing.T) {
+	t.Parallel()
+	api := NewAPI()
+	allIDs := make([]string, 0, 55)
+	matchingIDs := make([]string, 0, 30)
+	for index := range 55 {
+		status := "offline"
+		if index < 30 {
+			status = "ok"
+		}
+		region, err := api.Inject(linodego.Region{Status: status})
+		require.NoError(t, err)
+		allIDs = append(allIDs, region.ID)
+		if status == "ok" {
+			matchingIDs = append(matchingIDs, region.ID)
+		}
+	}
+	slices.Sort(allIDs)
+	slices.Sort(matchingIDs)
+	handler := api.NewHandler()
+	for _, tc := range []struct {
+		name   string
+		filter string
+		ids    []string
+	}{
+		{"all regions", "", allIDs},
+		{"filtered regions", `{"status":"ok"}`, matchingIDs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const pageSize = 25
+			pages := (len(tc.ids) + pageSize - 1) / pageSize
+			for iteration := 0; iteration < 3; iteration++ {
+				var ids []string
+				for pageNumber := 1; pageNumber <= pages; pageNumber++ {
+					path := fmt.Sprintf("/v4/regions?page=%d&page_size=%d", pageNumber, pageSize)
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
+					request.Header.Set("X-Filter", tc.filter)
+					response := httptest.NewRecorder()
+					handler.ServeHTTP(response, request)
+					require.Equal(t, http.StatusOK, response.Code)
+					var page struct {
+						Data    []linodego.Region `json:"data"`
+						Page    int               `json:"page"`
+						Pages   int               `json:"pages"`
+						Results int               `json:"results"`
+					}
+					require.NoError(t, json.Unmarshal(response.Body.Bytes(), &page))
+					require.Equal(t, pageNumber, page.Page)
+					require.Equal(t, pages, page.Pages)
+					require.Equal(t, len(tc.ids), page.Results)
+					for _, region := range page.Data {
+						ids = append(ids, region.ID)
+					}
+				}
+				require.Equal(t, tc.ids, ids)
+			}
+		})
+	}
 }

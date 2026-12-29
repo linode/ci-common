@@ -21,7 +21,7 @@ Supported filter fields are:
 
 * `Mutate` modifies and returns an existing instance, volume, disk, or config, selected by resource type and ID. A mutation cannot change an ID or a creation timestamp, and does not change a child resource's owning instance. `Mutate` sets the instance or volume's `updated` field; disk and config update timestamps are controlled by the callback. Callbacks operate on an isolated copy, and a panic leaves the stored resource unchanged. Callbacks must not call methods on the same fake or retain their argument after returning.
 
-* `Remove` deletes a resource using its type and ID. Removing an instance also removes its disks and configs. Removing a missing resource returns a Linode not-found error.
+* `Remove` deletes a resource using its type and ID. Removing an instance also removes its disks and configs and detaches its volumes. Removing a missing resource returns a Linode not-found error.
 
 * `InjectFault` triggers an error for a matched API interaction. Fault rules are matched before resource lookup, so a retained rule can still affect calls for a removed ID. Faults are currently not removed when a resource is deleted.
 

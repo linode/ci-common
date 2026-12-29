@@ -1,6 +1,7 @@
 package fakelinode
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,6 +229,7 @@ func handleRegions(api *API, writer http.ResponseWriter, request *http.Request) 
 		writeError(writer, err)
 		return
 	}
+	slices.SortFunc(filteredRegions, func(a, b linodego.Region) int { return cmp.Compare(a.ID, b.ID) })
 	writePage(writer, page, pageSize, filteredRegions)
 }
 
