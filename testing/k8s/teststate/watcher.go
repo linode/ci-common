@@ -20,61 +20,129 @@ import (
 // T is an alias for require.TestingT.
 type T = require.TestingT
 
-// When is a generic wrapper for Watcher.when that provides type safety.
-// It ensures the object type O matches between the third parameter and the mutation function.
-func When[O client.Object](w *Watcher, desc string, obj O, fn func(T, O)) {
-	// Convert the typed function to the internal signature
-	untypedFn := func(t T, o client.Object) {
-		if fn != nil {
-			fn(t, o.(O))
-		}
-	}
-
-	w.when(desc, obj, untypedFn)
-}
-
-// WhenDelete performs a cached delete of the given object (provided it has at least a namespaced name).
-// It is a no-op if the object does not exist.
-func WhenDelete[O client.Object](w *Watcher, desc string, obj O) {
-	w.whenDelete(desc, obj)
-}
-
-// Effect is syntactic sugar for Watcher.effect.
-func Effect(w *Watcher, desc string, fn func(T)) {
-	w.effect(desc, fn)
-}
-
-// Eventually is a generic wrapper for Watcher.eventually that provides type safety.
-// It ensures the object type O matches between the third parameter and the assertion function.
-// The args parameter accepts additional triplets of (string, O, func(T, O)) to register
-// multiple expectations in a single call.
-func Eventually[O runtime.Object](w *Watcher, desc string, obj O, fn func(T, O)) {
-	// Convert the typed function to the internal signature
-	untypedFn := func(t T, o runtime.Object) {
-		if fn != nil {
-			fn(t, o.(O))
-		}
-	}
-
-	w.eventually(desc, obj, untypedFn)
-}
-
-// Always is a generic wrapper for Watcher.always that provides type safety.
-// It ensures the object type O matches between the third parameter and the condition function.
-func Always[O runtime.Object](w *Watcher, desc string, obj O, fn func(O) bool) {
-	// Convert the typed function to the internal signature
-	untypedFn := func(o runtime.Object) bool {
-		return fn(o.(O))
-	}
-
-	w.always(desc, obj, untypedFn)
-}
-
 type Watcher struct {
 	cluster.Cluster
 
 	ts   *TestState
 	gvks map[schema.GroupVersionKind]struct{}
+}
+
+// When creates or mutates the given client.Object inside of a test context.
+func (w *Watcher) When[O client.Object](desc string, obj O, fns ...func(T, O)) *Watcher {
+	w.runTest("When", desc, func(t *testing.T) {
+		t.Helper()
+
+		_, err := controllerutil.CreateOrPatch(t.Context(), w.GetClient(), obj,
+			func() error {
+				for _, fn := range fns {
+					fn(t, obj)
+				}
+				return nil
+			},
+		)
+		require.NoError(t, err)
+	})
+	return w
+}
+
+// When is a legacy wrapper for Watcher.When.
+func When[O client.Object](w *Watcher, desc string, obj O, fns ...func(T, O)) {
+	w.When(desc, obj, fns...)
+}
+
+// Eventually watches the given object until it meets the assertions or timeout is reached.
+func (w *Watcher) Eventually[O runtime.Object](desc string, obj O, fns ...func(T, O)) *Watcher {
+	w.runTest("Eventually", desc, func(t *testing.T) {
+		t.Helper()
+
+		if !isNil(obj) {
+			w.watch(w.ts.t, obj)
+		}
+
+		require.EventuallyWithT(t, func(ct *assert.CollectT) {
+			t.Helper()
+
+			if !isNil(obj) {
+				require.NoError(ct, w.sync(t.Context(), obj))
+			}
+			for _, fn := range fns {
+				fn(ct, obj)
+			}
+		}, w.ts.opts.EventuallyTimeout, time.Millisecond*100)
+	})
+	return w
+}
+
+// Eventually is a legacy wrapper for Watcher.Eventually.
+func Eventually[O runtime.Object](w *Watcher, desc string, obj O, fns ...func(T, O)) {
+	w.Eventually(desc, obj, fns...)
+}
+
+// Always watches the given object and asserts the condition until it fails or timeout is reached.
+func (w *Watcher) Always[O runtime.Object](desc string, obj O, fns ...func(O) bool) *Watcher {
+	w.runTest("Always", desc, func(t *testing.T) {
+		t.Helper()
+
+		if !isNil(obj) {
+			w.watch(w.ts.t, obj)
+		}
+
+		require.Never(t, func() bool {
+			if !isNil(obj) {
+				_ = w.sync(t.Context(), obj)
+			}
+			for _, fn := range fns {
+				if !fn(obj) {
+					t.Fatalf("condition not met for object: %#v", obj)
+					return true
+				}
+			}
+			return false
+		}, w.ts.opts.EventuallyTimeout, time.Millisecond*100)
+	})
+	return w
+}
+
+// Always is a legacy wrapper for Watcher.Always.
+func Always[O runtime.Object](w *Watcher, desc string, obj O, fns ...func(O) bool) {
+	w.Always(desc, obj, fns...)
+}
+
+// WhenDelete deletes the given client.Object inside of a test context.
+// It is a no-op if the object does not exist.
+func (w *Watcher) WhenDelete[O client.Object](desc string, obj O) *Watcher {
+	w.runTest("WhenDelete", desc, func(t *testing.T) {
+		t.Helper()
+
+		err := w.GetClient().Get(t.Context(), client.ObjectKeyFromObject(obj), obj)
+		require.NoError(t, client.IgnoreNotFound(err))
+
+		err = w.GetClient().Delete(t.Context(), obj)
+		require.NoError(t, client.IgnoreNotFound(err))
+	})
+	return w
+}
+
+// WhenDelete is a legacy wrapper for Watcher.WhenDelete.
+func WhenDelete[O client.Object](w *Watcher, desc string, obj O) {
+	w.WhenDelete(desc, obj)
+}
+
+// Effect does a side effect inside of a test context.
+func (w *Watcher) Effect(desc string, fns ...func(T)) *Watcher {
+	w.runTest("Effect", desc, func(t *testing.T) {
+		t.Helper()
+
+		for _, fn := range fns {
+			fn(t)
+		}
+	})
+	return w
+}
+
+// Effect is syntactic sugar for Watcher.effect.
+func Effect(w *Watcher, desc string, fns ...func(T)) {
+	w.Effect(desc, fns...)
 }
 
 var (
@@ -114,83 +182,6 @@ func (w *Watcher) runTest(kind, desc string, fn func(*testing.T)) {
 		"%s%s%s | %s%s %s(%s)%s (took %s)",
 		blue, w.ts.t.Name(), reset, result, color, kind, desc, reset, took),
 	)
-}
-
-// when is the internal implementation of When.
-func (w *Watcher) when(desc string, obj client.Object, fn func(T, client.Object)) {
-	w.runTest("When", desc, func(t *testing.T) {
-		t.Helper()
-
-		_, err := controllerutil.CreateOrPatch(t.Context(), w.GetClient(), obj,
-			func() error {
-				fn(t, obj)
-				return nil
-			},
-		)
-		require.NoError(t, err)
-	})
-}
-
-func (w *Watcher) whenDelete(desc string, obj client.Object) {
-	w.runTest("WhenDelete", desc, func(t *testing.T) {
-		t.Helper()
-
-		err := w.GetClient().Get(t.Context(), client.ObjectKeyFromObject(obj), obj)
-		require.NoError(t, client.IgnoreNotFound(err))
-
-		err = w.GetClient().Delete(t.Context(), obj)
-		require.NoError(t, client.IgnoreNotFound(err))
-	})
-}
-
-func (w *Watcher) effect(desc string, fn func(T)) {
-	w.runTest("Effect", desc, func(t *testing.T) {
-		t.Helper()
-
-		fn(t)
-	})
-}
-
-// eventually is the internal implementation of Eventually.
-func (w *Watcher) eventually(desc string, obj runtime.Object, fn func(T, runtime.Object)) {
-	w.runTest("Eventually", desc, func(t *testing.T) {
-		t.Helper()
-
-		if !isNil(obj) {
-			w.watch(w.ts.t, obj)
-		}
-
-		require.EventuallyWithT(t, func(ct *assert.CollectT) {
-			t.Helper()
-
-			if !isNil(obj) {
-				require.NoError(ct, w.sync(t.Context(), obj))
-			}
-			fn(ct, obj)
-		}, w.ts.opts.EventuallyTimeout, time.Millisecond*100)
-	})
-}
-
-// always is the internal implementation of Always.
-func (w *Watcher) always(desc string, obj runtime.Object, fn func(runtime.Object) bool) {
-	w.runTest("Always", desc, func(t *testing.T) {
-		t.Helper()
-
-		if !isNil(obj) {
-			w.watch(w.ts.t, obj)
-		}
-
-		require.Never(t, func() bool {
-			if !isNil(obj) {
-				_ = w.sync(t.Context(), obj)
-			}
-			if !fn(obj) {
-				t.Fatalf("condition not met for object: %#v", obj)
-				return true
-			}
-			return false
-		}, w.ts.opts.EventuallyTimeout, time.Millisecond*100)
-	})
 }
 
 func (w *Watcher) watch(t *testing.T, obj runtime.Object) {

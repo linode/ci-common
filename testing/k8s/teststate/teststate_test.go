@@ -37,6 +37,57 @@ func TestWatcher(t *testing.T) {
 	deploy.SetNamespace(corev1.NamespaceDefault)
 	deploy.Spec.Template.Labels = map[string]string{"app": "deployment"}
 
+	watch.
+		When("scale deployment", &deploy, func(_ T, obj *appsv1.Deployment) {
+			obj.Spec.Replicas = ptr.To[int32](2)
+		}).
+		Eventually("replicaset replicas match deployment replicas",
+			&appsv1.ReplicaSet{
+				Name:      "deployment-1",
+				Namespace: corev1.NamespaceDefault,
+			},
+			func(t T, obj *appsv1.ReplicaSet) {
+				require.Equal(t, obj.Spec.Replicas, deploy.Spec.Replicas)
+				require.Equal(t, obj.Spec.Template.Labels, deploy.Spec.Template.Labels)
+			}).
+		Always("replicaset app label matches deployment app label",
+			&appsv1.ReplicaSet{
+				Name:      "deployment-1",
+				Namespace: corev1.NamespaceDefault,
+			},
+			func(obj *appsv1.ReplicaSet) bool {
+				return obj.Spec.Template.Labels["app"] == deploy.Spec.Template.Labels["app"]
+			},
+		).
+		Eventually("pods match replicaset replicas",
+			NewList(&corev1.PodList{}, client.MatchingLabels(deploy.Spec.Template.Labels)),
+			func(t T, list List[*corev1.PodList]) {
+				require.Len(t, list.Get().Items, 2)
+				podList := list.Get()
+				for idx := range 2 {
+					pod := podList.Items[idx]
+					require.Equal(t, pod.Name, "deployment-1-pod-"+strconv.Itoa(idx))
+					require.Equal(t, pod.Namespace, corev1.NamespaceDefault)
+					require.Equal(t, pod.Status.Phase, corev1.PodRunning)
+				}
+			},
+		).
+		WhenDelete("delete deployment", &deploy)
+}
+
+func TestWatcher_Legacy(t *testing.T) {
+	ts := NewTestState(t, TestStateOptions{
+		EventuallyTimeout: time.Second,
+		AlwaysTimeout:     time.Second,
+	})
+
+	watch := ts.Watch(setup(t))
+
+	var deploy appsv1.Deployment
+	deploy.SetName("deployment")
+	deploy.SetNamespace(corev1.NamespaceDefault)
+	deploy.Spec.Template.Labels = map[string]string{"app": "deployment"}
+
 	When(watch, "scale deployment", &deploy,
 		func(_ T, obj *appsv1.Deployment) {
 			obj.Spec.Replicas = ptr.To[int32](2)
